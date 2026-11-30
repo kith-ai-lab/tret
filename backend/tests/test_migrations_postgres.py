@@ -705,13 +705,20 @@ async def test_the_documented_manual_recovery_actually_works(engine):
 async def test_downgrade_one_step_then_upgrade_again(engine):
     await ensure_schema(engine)
     script = ScriptDirectory.from_config(alembic_config())
-    previous = script.get_revision(head_revision()).down_revision
+    head = script.get_revision(head_revision())
+    previous = head.down_revision
     assert previous, "head has no down_revision; adjust this test"
+    if isinstance(previous, tuple):
+        # A merge head: "-1" is ambiguous, so step back to one parent; that removes only the
+        # merge revision and leaves both parents as heads.
+        target, expected = previous[0], frozenset(previous)
+    else:
+        target, expected = "-1", frozenset({previous})
 
     async with engine.connect() as conn:
-        await conn.run_sync(_downgrade, "-1")
+        await conn.run_sync(_downgrade, target)
         await conn.commit()
-    assert await _heads(engine) == frozenset({previous})
+    assert await _heads(engine) == expected
 
     async with engine.connect() as conn:
         await conn.run_sync(_upgrade, "head")
@@ -778,3 +785,22 @@ async def test_app_boots_against_a_legacy_create_all_database(database, app_agai
         assert await _diff(engine) == []
     finally:
         await engine.dispose()
+
+
+# ── the two branches joined by the merge revision f6b2d8e4a917 ────────────────
+@pytest.mark.parametrize(
+    "branch_tip",
+    [
+        "c5e8a2d7b941",  # the audit fix branch: where Tret Cloud was when the merge landed
+        "e3a9c5d1b784",  # the evaluation chain: where a database built from main was
+    ],
+)
+async def test_a_database_on_either_branch_upgrades_to_the_merged_head(engine, branch_tip):
+    async with engine.connect() as conn:
+        await conn.run_sync(_upgrade, branch_tip)
+        await conn.commit()
+    assert await _heads(engine) == frozenset({branch_tip})
+
+    await ensure_schema(engine)
+    assert await _heads(engine) == frozenset({head_revision()})
+    assert await _diff(engine) == []
