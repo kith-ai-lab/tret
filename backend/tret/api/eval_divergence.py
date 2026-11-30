@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.api.auth import current_user
-from tret.api.workspace import WorkspaceContext, current_workspace, require_workspace_approver
+from tret.api.workspace import WorkspaceContext, current_workspace, require_workspace_approver, require_eval_workspace
 from tret.db.engine import get_db
 from tret.db.models import DivergenceSet
 from tret.evaluation import divergence as dv
@@ -36,7 +36,7 @@ def _require_enabled() -> None:
         raise HTTPException(404, "Not found")
 
 
-router = APIRouter(prefix="/api/eval/divergence", tags=["eval-divergence"], dependencies=[Depends(_require_enabled)])
+router = APIRouter(prefix="/api/eval/divergence", tags=["eval-divergence"], dependencies=[Depends(_require_enabled), Depends(require_eval_workspace)])
 
 
 class PreviewIn(BaseModel):

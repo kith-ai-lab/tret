@@ -211,6 +211,58 @@ async def create_extract_batch(
     )
 
 
+async def extract_report_in_run(
+    ctx: DirectContext, *, report_id: uuid.UUID, module_set: ModuleSet, window_tokens: int,
+    batch_target_id: uuid.UUID | None, source_target_id: Any = None,
+) -> DirectResult:
+    """The body of one extraction run, shared by the batch profile and the single-report path
+    (`evaluation/extract_one.py`): read the normalised report, extract its modules through
+    `ctx.call_json`, store the result against `batch_target_id` (None for a report that belongs to
+    no batch: such a result never enters a peer pool) and propose a NACE classification when there
+    is a source target to carry it."""
+    report = await ctx.db.get(DisclosureReport, report_id)
+    if report is None:
+        return DirectResult(error="the report no longer exists")
+    # Defence in depth: the register was built inside the workspace, but a row is only ever
+    # read through the workspace of the run that asks for it.
+    project = await ctx.db.get(Project, report.project_id)
+    if project is None or project.workspace_id != ctx.workspace_id:
+        return DirectResult(error="the report does not belong to this workspace")
+    if report.status != "normalised" or not report.markdown_key:
+        return DirectResult(error=f"the report is {report.status}, not normalised")
+    try:
+        markdown = (await get_store().get(report.markdown_key)).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return DirectResult(error="the report's Markdown is missing from storage")
+    result = await ex.extract_markdown(markdown, module_set, ctx.call_json, window_tokens=window_tokens)
+    models = [s_.model.id for s_ in ctx.accounting.segments]
+    row, stored = await ex.store_result(
+        ctx.db, report, result, module_set, workspace_id=ctx.workspace_id,
+        batch_target_id=batch_target_id, run_id=ctx.run.id, models=models,
+    )
+    outcome = {
+        "extraction_id": str(row.id),
+        "status": result.status,
+        "stored": stored,
+        "windows": result.windows,
+        "present": [s_ for s_, m in result.modules.items() if m.present],
+        "absent": [s_ for s_, m in result.modules.items() if not m.present],
+        "issues": len(result.issues),
+        "models": models,
+    }
+    if result.status == ex.STATUS_FAILED:
+        await ctx.db.commit()
+        return DirectResult(outcome=outcome, error=result.error or "no window could be extracted")
+    if stored:
+        source_target = await ctx.db.get(BatchTarget, uuid.UUID(str(source_target_id))) if source_target_id else None
+        outcome["nace"] = await ex.apply_nace_proposal(
+            ctx.db, workspace_id=ctx.workspace_id, source_target=source_target, report=report,
+            proposal=result.metadata.get("nace_proposal"),
+        )
+    await ctx.db.commit()
+    return DirectResult(outcome=outcome)
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # the profile
 # ══════════════════════════════════════════════════════════════════════════
@@ -285,52 +337,14 @@ class DisclosureExtractProfile:
     # ── the direct executor ────────────────────────────────────────────
     async def run_direct(self, ctx: DirectContext) -> DirectResult:
         report_id = uuid.UUID(str((ctx.target.task_input or {})["report_id"]))
-        report = await ctx.db.get(DisclosureReport, report_id)
-        if report is None:
-            return DirectResult(error="the report no longer exists")
-        # Defence in depth: the register was built inside the workspace, but a row is only ever
-        # read through the workspace of the batch that asks for it.
-        project = await ctx.db.get(Project, report.project_id)
-        if project is None or project.workspace_id != ctx.workspace_id or ctx.batch.workspace_id != ctx.workspace_id:
+        if ctx.batch.workspace_id != ctx.workspace_id:
             return DirectResult(error="the report does not belong to this workspace")
-        if report.status != "normalised" or not report.markdown_key:
-            return DirectResult(error=f"the report is {report.status}, not normalised")
-        try:
-            markdown = (await get_store().get(report.markdown_key)).decode("utf-8", errors="replace")
-        except FileNotFoundError:
-            return DirectResult(error="the report's Markdown is missing from storage")
-        module_set = ModuleSet.model_validate(ctx.settings["module_set"])
-        result = await ex.extract_markdown(
-            markdown, module_set, ctx.call_json,
+        return await extract_report_in_run(
+            ctx, report_id=report_id, module_set=ModuleSet.model_validate(ctx.settings["module_set"]),
             window_tokens=int(ctx.settings.get("window_tokens") or get_settings().extract_window_tokens),
+            batch_target_id=ctx.target.id,
+            source_target_id=(ctx.target.task_input or {}).get("source_target_id"),
         )
-        models = [s_.model.id for s_ in ctx.accounting.segments]
-        row, stored = await ex.store_result(
-            ctx.db, report, result, module_set, workspace_id=ctx.workspace_id,
-            batch_target_id=ctx.target.id, run_id=ctx.run.id, models=models,
-        )
-        outcome = {
-            "extraction_id": str(row.id),
-            "status": result.status,
-            "stored": stored,
-            "windows": result.windows,
-            "present": [s_ for s_, m in result.modules.items() if m.present],
-            "absent": [s_ for s_, m in result.modules.items() if not m.present],
-            "issues": len(result.issues),
-            "models": models,
-        }
-        if result.status == ex.STATUS_FAILED:
-            await ctx.db.commit()
-            return DirectResult(outcome=outcome, error=result.error or "no window could be extracted")
-        if stored:
-            source_id = (ctx.target.task_input or {}).get("source_target_id")
-            source_target = await ctx.db.get(BatchTarget, uuid.UUID(source_id)) if source_id else None
-            outcome["nace"] = await ex.apply_nace_proposal(
-                ctx.db, workspace_id=ctx.workspace_id, source_target=source_target, report=report,
-                proposal=result.metadata.get("nace_proposal"),
-            )
-        await ctx.db.commit()
-        return DirectResult(outcome=outcome)
 
     # ── settling ───────────────────────────────────────────────────────
     async def settle_outcome(
@@ -441,5 +455,5 @@ register_profile(PROFILE)
 
 __all__ = [
     "CreateExtractBatchBody", "PROFILE", "DisclosureExtractProfile", "build_register",
-    "create_extract_batch", "extract_enabled",
+    "create_extract_batch", "extract_enabled", "extract_report_in_run",
 ]

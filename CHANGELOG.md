@@ -62,6 +62,31 @@ for what to check on an existing install.
 
 ### Added
 
+- **Triad mechanism for client drafts (experimental, off by default), PR 10 of the disclosure
+  evaluation engine.** `tret.evaluation.triad` ranks one private draft module against two public peers
+  at a time (A/B/C order random) through the tournament's frozen jury, never a pinned model, with
+  company names and domains masked in all three texts. It refits the draft's rating with the peers'
+  ratings held fixed (the tournament's Elo scale) and places the rating and its 90% interval in the
+  pool's deciles or quintiles as a floor and ceiling band. Each triad is a billed `Run` through
+  `execute_direct`, marked `_eval_triad`, and pauses rather than fails on a credit gate or provider
+  outage. The runtime, draft intake and API live in Tret Cloud; core holds the mechanism and the
+  **Drafts** section of the Evaluation page, which appears only where `/api/triad/drafts` answers.
+  The firewall lint treats `triad` as Engine 1.
+- **`TRET_EVAL_WORKSPACES`:** a comma-separated list of workspace ids that may use the evaluation
+  features. Every evaluation route (tournaments, anchor sets, jury, credibility, divergence, report
+  extractions and review, peer taxonomy) answers 404 for any other workspace. Empty means all.
+- **Normaliser work queue (`TRET_DISCLOSURE_NORMALISER_WHERE=worker`).** `enqueue_normalise` queues a
+  document's report and `tret disclosure normalise-worker` converts it on a separate machine. Claims use
+  `FOR UPDATE SKIP LOCKED` with a claim token and heartbeat; a lost claim's result is discarded, a row
+  that crashes the worker three times ends `failed`, a forced rerun never replaces a good report with a
+  failure, and SIGTERM releases the row after a 20 s grace. With the normaliser off the worker idles
+  instead of exiting. `source_kind="esef"` normalises an uploaded ESEF zip. `inline` (the default) keeps
+  today's behaviour.
+- **Single-report extraction:** `tret.evaluation.extract_one.extract_report` runs the Stage 2 extractor
+  on one standalone report as a billed run, refuses batch reports and peer-pool members, allows one
+  extraction per report at a time, and reports a shutdown-interrupted run as `interrupted` so it can be
+  retried. Extractions without a batch target never enter a peer pool (before, one could push a real
+  peer with the same text out of the pool).
 - **Divergence and human spot checks (experimental, `TRET_EVAL_DIVERGENCE`, off by default), PR 9 of the
   disclosure evaluation engine.** Joins one completed credibility pass (Engine 2, whole report) with 1 to 4
   completed tournaments (Engine 1, modules) per report: the mean module decile against the Credibility Score,

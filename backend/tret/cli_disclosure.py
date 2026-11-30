@@ -120,6 +120,15 @@ def register(sub: argparse._SubParsersAction) -> None:
     rvw.add_argument("--all", action="store_true", help="Include items that already have a decision")
     rvw.add_argument("--json", action="store_true", help="Print raw JSON")
 
+    wrk = dsub.add_parser(
+        "normalise-worker",
+        help="Convert reports queued by enqueue_normalise (a separate machine; needs TRET_DISCLOSURE_NORMALISER=on)",
+        description="Claim `queued` disclosure reports one at a time and normalise them until stopped "
+        "(SIGTERM finishes the current report, then exits). A report stuck `normalising` is requeued. While the normaliser setting is off it logs a warning and idles instead of exiting.",
+    )
+    wrk.add_argument("--once", action="store_true", help="Drain the queue now, then exit")
+    wrk.add_argument("--poll", type=float, default=5.0, metavar="SECONDS", help="Seconds between polls of an empty queue")
+
     one = dsub.add_parser(
         "normalise-file",
         help="Normalise one local PDF (or ESEF .zip/.xbri) with no database; writes <stem>.md and <stem>.metrics.json",
@@ -132,6 +141,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 def run(args: argparse.Namespace) -> int:
     if args.disclosure_command == "normalise-file":
         return _normalise_file(args)
+    if args.disclosure_command == "normalise-worker":
+        return _normalise_worker(args)
     if args.disclosure_command == "extract":
         return _extract(args)
     if args.disclosure_command == "claim-density":
@@ -244,6 +255,31 @@ def _normalise_batch(args: argparse.Namespace) -> int:
     counts = {k: sum(1 for r in reports if r["status"] == k) for k in ("normalised", "quarantined", "failed")}
     print(f"{len(summaries)} target(s), {len(reports)} report(s): " + ", ".join(f"{n} {k}" for k, n in counts.items()))
     return 1 if counts["failed"] else 0
+
+
+def _normalise_worker(args: argparse.Namespace) -> int:
+    import asyncio
+    import logging
+
+    from tret.config import get_settings
+    from tret.services import normalise
+
+    if args.poll <= 0:
+        print("error: --poll must be greater than 0", file=sys.stderr)
+        return 2
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    if not normalise.normaliser_enabled(get_settings()):
+        # Not an error: a process group that runs this worker (Fly) must not crash-loop while the
+        # feature is off. Log once, then idle until SIGTERM (or return at once with --once).
+        logging.getLogger("tret.normalise").warning(
+            "normalise worker: the normaliser is off (TRET_DISCLOSURE_NORMALISER); idling, nothing will be converted"
+        )
+        if not args.once:
+            asyncio.run(normalise.idle_until_stopped(args.poll))
+        return 0
+    done = asyncio.run(normalise.run_normalise_worker(poll_seconds=args.poll, once=args.once))
+    print(f"normalised {done} report(s)")
+    return 0
 
 
 def _batch_uuid(raw: str):

@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret import taxonomy
 from tret.api.auth import current_user
-from tret.api.workspace import WorkspaceContext, current_workspace, require_workspace_admin
+from tret.api.workspace import WorkspaceContext, current_workspace, require_workspace_admin, require_eval_workspace
 from tret.config import get_settings
 from tret.db.engine import get_db
 from tret.db.models import CompanyClassification, User
@@ -38,7 +38,7 @@ def _require_enabled() -> None:
 
 
 # A router-level dependency, so the 404 comes before any auth or role answer.
-router = APIRouter(prefix="/api", tags=["peer-taxonomy"], dependencies=[Depends(_require_enabled)])
+router = APIRouter(prefix="/api", tags=["peer-taxonomy"], dependencies=[Depends(_require_enabled), Depends(require_eval_workspace)])
 
 
 class ManualClassificationIn(BaseModel):

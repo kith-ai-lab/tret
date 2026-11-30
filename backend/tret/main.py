@@ -50,6 +50,7 @@ from tret.config import enforce_production_safety, get_settings
 from tret.db.engine import get_engine, get_session_factory
 from tret.db.migrate import ensure_schema
 from tret.engine.extensions import get_extension_registry, load_extensions
+from tret.evaluation import extract_one
 from tret.net import log_egress_at_boot
 from tret.providers.catalog import dynamic_refresh_loop, get_catalog
 from tret.services import collections as collections_service
@@ -419,6 +420,11 @@ async def lifespan(app: FastAPI):
                 # mid-drain spawns its follow-up task into its registry, and the
                 # drain must wait for that one too (no new target launches while
                 # draining — `collections._launch` checks the flag).
+                # Single-report extractions (client drafts) first: give them the drain window, then
+                # cancel what is left so each run ends `cancelled` / "interrupted by shutdown" (a
+                # caller can retry) rather than as an orphan the sweep below marks `failed`.
+                if not await extract_one.drain_extractions(get_settings().shutdown_drain_seconds):
+                    await extract_one.cancel_extractions(5.0)
                 await _drain_in_flight_runs(
                     db,
                     _LiveTasks(

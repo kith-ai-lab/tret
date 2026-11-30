@@ -196,3 +196,13 @@ def require_workspace_role(min_role: str):
 
 require_workspace_admin = require_workspace_role("admin")
 require_workspace_approver = require_workspace_role("approver")
+
+
+async def require_eval_workspace(ctx: WorkspaceContext = Depends(current_workspace)) -> WorkspaceContext:
+    """Router-level guard for the evaluation surfaces: a workspace outside `TRET_EVAL_WORKSPACES` gets the
+    same 404 as a feature that is off. List it after the feature guard so that one answers first."""
+    from tret.config import eval_workspace_allowed
+
+    if not eval_workspace_allowed(ctx.id):
+        raise HTTPException(404, "Not found")
+    return ctx

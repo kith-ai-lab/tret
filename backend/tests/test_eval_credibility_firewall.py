@@ -84,7 +84,7 @@ def test_lint_catches_what_it_should(tmp_path):
 
 
 def test_engine_1_never_sees_engine_2():
-    for name in "tournament juror jury pairing ratings pools anchors diagnostics".split():
+    for name in "tournament juror jury pairing ratings pools anchors diagnostics triad".split():
         src = (EVAL / f"{name}.py").read_text()
         for mod in targets(EVAL / f"{name}.py"):
             assert not mod.endswith((".credibility", ".sealed")) and "evaluation.credibility" not in mod and "evaluation.sealed" not in mod, (name, mod)

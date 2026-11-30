@@ -55,13 +55,14 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:  # pragma: no cover
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -83,6 +84,10 @@ KIND_ESEF_REFLOW = "esef_reflow"
 STATUS_NORMALISED = "normalised"
 STATUS_QUARANTINED = "quarantined"
 STATUS_FAILED = "failed"
+# Worker queue (`enqueue_normalise` / `claim_next_queued`): a queued report waits for a worker, a
+# normalising one is claimed (its `updated_at` is the claim time).
+STATUS_QUEUED = "queued"
+STATUS_NORMALISING = "normalising"
 
 # Quarantine rules, checked in this order. Quarantined reports still keep their Markdown.
 QUARANTINE_EMPTY = "empty"  # no pages, or no text at all
@@ -479,6 +484,8 @@ def run_worker(
 ) -> WorkerRun:
     """Run one worker child; kill it past `timeout_seconds` or above `max_rss_mb`. The
     child writes JSON to a temp file (`--out`); its stderr tail explains a failure."""
+    if _SHUTDOWN.is_set():
+        return WorkerRun(None, SHUTDOWN_ERROR, 0.0, 0.0)
     with tempfile.TemporaryDirectory(prefix="tret-normalise-") as tmp:
         out = os.path.join(tmp, "out.json")
         err_path = os.path.join(tmp, "stderr.txt")
@@ -509,6 +516,10 @@ def run_worker(
                     if peak > max_rss_mb:
                         _kill_group(proc)
                         error = f"killed: memory {peak:.0f} MB over the {max_rss_mb:.0f} MB limit"
+                        break
+                    if _SHUTDOWN.is_set():
+                        _kill_group(proc)
+                        error = SHUTDOWN_ERROR
                         break
                     if time.monotonic() - started > timeout_seconds:
                         _kill_group(proc)
@@ -593,7 +604,11 @@ def normalise_pdf_file(path: Path, settings: Any) -> NormaliseResult:
     if use_docling and table_pages:
         recalls: list[float] = []
         for chunk in chunk_pages(table_pages, int(settings.normaliser_chunk_pages)):
+            if _SHUTDOWN.is_set():  # the worker gave up on this conversion: stop spawning children
+                return _failed(KIND_PDF, SHUTDOWN_ERROR)
             res = convert_chunk(path, chunk, settings)
+            if _SHUTDOWN.is_set():
+                return _failed(KIND_PDF, SHUTDOWN_ERROR)
             metrics["seconds_docling"] += res.seconds
             metrics["peak_rss_mb"] = max(metrics["peak_rss_mb"], res.peak_rss_mb)
             metrics["docling_version"] = res.docling_version or metrics["docling_version"]
@@ -735,6 +750,21 @@ def document_source(document: Any) -> str | None:
     return None
 
 
+SOURCE_KINDS = ("pdf", "esef")
+
+
+def resolve_source(document: Any, source_kind: str | None = None, report: Any = None) -> str | None:
+    """The conversion path for `document`: an explicit `source_kind`, else the choice stored on its report
+    row (`metrics.source_kind`, set by `enqueue_normalise(source_kind=...)`), else `document_source`."""
+    kind = source_kind or ((getattr(report, "metrics", None) or {}).get("source_kind") if report is not None else None)
+    return kind if kind in SOURCE_KINDS else document_source(document)
+
+
+def _check_source_kind(source_kind: str | None) -> None:
+    if source_kind is not None and source_kind not in SOURCE_KINDS:
+        raise NormaliseQueueError(f"source_kind must be 'pdf' or 'esef', not {source_kind!r}")
+
+
 async def _existing_report(session: AsyncSession, document_id: uuid.UUID) -> DisclosureReport | None:
     from sqlalchemy import select
 
@@ -773,6 +803,9 @@ def _apply_result(
     shared = (report.metrics or {}).get("also_linked_targets")
     if shared:
         metrics["also_linked_targets"] = shared
+    chosen = (report.metrics or {}).get("source_kind")  # an explicit enqueue_normalise(source_kind=...)
+    if chosen:
+        metrics["source_kind"] = chosen
     report.source_kind = result.source_kind
     report.status = result.status
     report.quarantine_reason = result.quarantine_reason
@@ -791,6 +824,7 @@ async def normalise_document(
     run_id: uuid.UUID | None = None,
     force: bool = False,
     settings: Any = None,
+    source_kind: str | None = None,
 ) -> DisclosureReport | None:
     """Normalise `document` once per `NORMALISER_VERSION` and return its report row
     (None for a file type the normaliser does not read). A report already
@@ -800,23 +834,31 @@ async def normalise_document(
     reading or storing the document marks that report `failed` instead of raising, so a
     batch carries on. Two processes racing to create the same row both end on one row
     (the loser updates it). Flushes, never commits."""
-    from sqlalchemy.exc import IntegrityError
-
     from tret.config import get_settings
-    from tret.db.models import DisclosureReport
-    from tret.storage import document_local_path, get_store, normalised_key
 
     settings = settings or get_settings()
     if not normaliser_enabled(settings):
         raise NormaliserDisabledError("TRET_DISCLOSURE_NORMALISER is off")
-    kind = document_source(document)
+    _check_source_kind(source_kind)
+    report = await _existing_report(session, document.id)
+    kind = resolve_source(document, source_kind, report)
     if kind is None:
         return None
-    report = await _existing_report(session, document.id)
     if report is not None and not force and report.status in (STATUS_NORMALISED, STATUS_QUARANTINED):
         _link_target(report, target, run_id)
         await session.flush()
         return report
+
+    result, key, digest = await _convert_document(document, settings, kind)
+    return await _record_result(session, document, report, result, key, digest, target, run_id)
+
+
+async def _convert_document(
+    document: Document, settings: Any, kind: str
+) -> tuple[NormaliseResult, str | None, str | None]:
+    """Convert one document and store its Markdown. Touches no database and never raises:
+    a failure comes back as a `failed` result. Returns `(result, markdown_key, sha256)`."""
+    from tret.storage import document_local_path, get_store, normalised_key
 
     failed_kind = KIND_PDF if kind == "pdf" else KIND_ESEF_PAGED
     store = get_store(settings)
@@ -843,6 +885,24 @@ async def normalise_document(
             log.exception("storing the Markdown of document %s failed", document.id)
             result = _failed(failed_kind, f"could not store the Markdown: {type(e).__name__}: {e}")
             key = digest = None
+    return result, key, digest
+
+
+async def _record_result(
+    session: AsyncSession,
+    document: Document,
+    report: DisclosureReport | None,
+    result: NormaliseResult,
+    key: str | None,
+    digest: str | None,
+    target: BatchTarget | None,
+    run_id: uuid.UUID | None,
+) -> DisclosureReport:
+    """Write a conversion result onto `report` (created when None). A failed result never
+    replaces a `normalised` or `quarantined` report: it only records `metrics.last_error`."""
+    from sqlalchemy.exc import IntegrityError
+
+    from tret.db.models import DisclosureReport
 
     if (
         result.status == STATUS_FAILED
@@ -1002,3 +1062,481 @@ async def normalise_batch(
         if progress is not None:
             progress(summary)
     return summaries
+
+
+# ── worker queue (decision 8: normalisation runs on its own machine) ─────────
+# Queue state lives in `DisclosureReport.metrics` (no migration):
+#   requeue  {"requested_at"}  a forced rerun of a good (normalised/quarantined) report is
+#                              pending; the report keeps its status and Markdown meanwhile.
+#   claim    {"token", "at"}   the worker that holds the row; its final write must present
+#                              this token. `updated_at` is the claim's heartbeat.
+#   attempts int               claims so far, capped by `max_attempts` in `requeue_stale`.
+GOOD_STATUSES = (STATUS_NORMALISED, STATUS_QUARANTINED)
+DEFAULT_MAX_ATTEMPTS = 3
+HEARTBEAT_SECONDS = 60.0
+SHUTDOWN_GRACE_SECONDS = 20.0
+SHUTDOWN_ERROR = "killed: the worker is shutting down"
+# Set when the worker gives up on a running conversion at shutdown: `run_worker` kills its child.
+_SHUTDOWN = threading.Event()
+
+
+class NormaliseQueueError(RuntimeError):
+    """The document cannot be queued (a file kind the normaliser does not read)."""
+
+
+@dataclass(frozen=True)
+class Claim:
+    report_id: uuid.UUID
+    token: str
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def claim_token(report: Any) -> str | None:
+    return ((report.metrics or {}).get("claim") or {}).get("token")
+
+
+def requeue_pending(report: Any) -> bool:
+    """True while a forced rerun of a good report waits for (or is held by) a worker."""
+    return bool((report.metrics or {}).get("requeue"))
+
+
+def _without(metrics: dict | None, *keys: str) -> dict:
+    return {k: v for k, v in (metrics or {}).items() if k not in keys}
+
+
+def normaliser_where(settings: Any = None) -> str:
+    if settings is None:
+        from tret.config import get_settings
+
+        settings = get_settings()
+    return (getattr(settings, "disclosure_normaliser_where", "inline") or "inline").strip().lower()
+
+
+async def enqueue_normalise(
+    session: AsyncSession, document: Document, *, force: bool = False, settings: Any = None,
+    source_kind: Literal["pdf", "esef"] | None = None,
+) -> DisclosureReport:
+    """Queue `document` for normalisation. `inline` mode (the default) converts it right here through
+    `normalise_document` and returns that report; `worker` mode only creates or reuses the report row
+    (no conversion, a worker claims it). A report already `normalised` or `quarantined` is returned
+    untouched unless `force`; a forced requeue of one KEEPS its status and Markdown (so extraction and
+    Engine 2 can still use it) and only sets the `metrics.requeue` marker, which the worker clears
+    when the rerun lands or fails. A `failed` or `pending` one becomes `queued`; one `normalising` is
+    left to its worker. `source_kind` ("pdf" or "esef"; default None keeps the detection by filename and
+    `meta.provenance`) says how to read a document the detection would not take, such as a `.zip` or
+    `.xbri` ESEF draft uploaded with no `esef_filing` provenance; the choice is kept on the report row
+    (`metrics.source_kind`) so the worker uses it. Raises `NormaliseQueueError` for a file kind the
+    normaliser does not read. Flushes, never commits."""
+    from sqlalchemy.exc import IntegrityError
+
+    from tret.config import get_settings
+    from tret.db.models import DisclosureReport
+
+    settings = settings or get_settings()
+    if not normaliser_enabled(settings):
+        raise NormaliserDisabledError("TRET_DISCLOSURE_NORMALISER is off")
+    _check_source_kind(source_kind)
+    kind = source_kind or document_source(document)
+    if kind is None:
+        raise NormaliseQueueError(f"{document.filename!r} is not a PDF or ESEF package: the normaliser cannot read it")
+    if normaliser_where(settings) != "worker":
+        report = await normalise_document(session, document, force=force, settings=settings, source_kind=source_kind)
+        if report is None:  # pragma: no cover - document_source was checked above
+            raise NormaliseQueueError(f"{document.filename!r} is not a PDF or ESEF package: the normaliser cannot read it")
+        return report
+
+    report = await _existing_report(session, document.id)
+    if report is not None:
+        if source_kind and (report.metrics or {}).get("source_kind") != source_kind:
+            report.metrics = {**(report.metrics or {}), "source_kind": source_kind}
+        if report.status in GOOD_STATUSES:
+            if force and not requeue_pending(report):
+                report.metrics = {
+                    **_without(report.metrics, "attempts"), "requeue": {"requested_at": _utcnow().isoformat()}
+                }
+        elif report.status != STATUS_NORMALISING:
+            report.status = STATUS_QUEUED
+            report.error = None
+            report.metrics = _without(report.metrics, "claim", "attempts")
+        await session.flush()
+        return report
+    report = DisclosureReport(
+        project_id=document.project_id, document_id=document.id, normaliser_version=NORMALISER_VERSION,
+        source_kind=KIND_PDF if kind == "pdf" else KIND_ESEF_PAGED, status=STATUS_QUEUED,
+        metrics={"source_kind": source_kind} if source_kind else {},
+    )
+    try:
+        async with session.begin_nested():
+            session.add(report)
+            await session.flush()
+    except IntegrityError:
+        report = await _existing_report(session, document.id)
+        if report is None:
+            raise
+    return report
+
+
+def _claimable():
+    """(fresh, forced) SQL conditions: a `queued` row, or a good row with a pending unclaimed requeue."""
+    from sqlalchemy import and_
+
+    from tret.db.models import DisclosureReport as DR
+
+    fresh = DR.status == STATUS_QUEUED
+    forced = and_(
+        DR.status.in_(GOOD_STATUSES),
+        DR.metrics["requeue"].as_string().is_not(None),
+        DR.metrics["claim"].as_string().is_(None),
+    )
+    return fresh, forced
+
+
+async def claim_next(session_factory: Any) -> Claim | None:
+    """Atomically claim the oldest claimable report (first-time rows before forced reruns of good reports,
+    so a fresh upload is never starved by a bulk rerun) and return `Claim(report_id, token)` (None when the
+    queue is empty). Claimable: `queued`, or `normalised`/`quarantined` with a pending forced requeue.
+    A fresh row moves to `normalising`; a forced one keeps its good status. Either way a random token
+    and the attempt count go into `metrics`, and `updated_at` starts the heartbeat. The candidate is
+    picked with FOR UPDATE SKIP LOCKED on Postgres and the UPDATE repeats the claimable condition, so
+    two workers never take one row (sqlite: the loser's UPDATE matches nothing and it picks again).
+    Commits."""
+    from sqlalchemy import case, or_, select, update
+
+    from tret.db.models import DisclosureReport as DR
+
+    fresh, forced = _claimable()
+    for _ in range(8):
+        async with session_factory() as db:
+            row = (
+                await db.execute(
+                    select(DR.id, DR.status, DR.metrics).where(or_(fresh, forced))
+                    .order_by(case((DR.status == STATUS_QUEUED, 0), else_=1), DR.created_at, DR.id)
+                    .limit(1).with_for_update(skip_locked=True)
+                )
+            ).first()
+            if row is None:
+                return None
+            is_fresh = row.status == STATUS_QUEUED
+            token = uuid.uuid4().hex
+            now = _utcnow()
+            metrics = {
+                **(row.metrics or {}),
+                "claim": {"token": token, "at": now.isoformat()},
+                "attempts": int((row.metrics or {}).get("attempts") or 0) + 1,
+            }
+            res = await db.execute(
+                update(DR).where(DR.id == row.id, fresh if is_fresh else forced)
+                .values(status=STATUS_NORMALISING if is_fresh else row.status, metrics=metrics, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            if res.rowcount:
+                return Claim(row.id, token)
+    return None
+
+
+async def claim_next_queued(session_factory: Any) -> uuid.UUID | None:
+    """`claim_next` for callers that only need the id."""
+    claim = await claim_next(session_factory)
+    return claim.report_id if claim is not None else None
+
+
+async def requeue_stale(
+    session_factory: Any, stale_after_seconds: float = 1800, max_attempts: int = DEFAULT_MAX_ATTEMPTS
+) -> int:
+    """Release claims whose heartbeat (`updated_at`) is older than `stale_after_seconds` (a worker that
+    died): a `normalising` row goes back to `queued`, a forced rerun of a good report just loses its
+    claim. A claim that has already been taken `max_attempts` times is not retried: a fresh row becomes
+    `failed` ("normaliser crashed N times"); a good report keeps its status and records the reason in
+    `metrics.last_error`. Returns how many rows were requeued. Commits."""
+    from datetime import timedelta
+
+    from sqlalchemy import or_, select
+
+    from tret.db.models import DisclosureReport as DR
+
+    cutoff = _utcnow() - timedelta(seconds=stale_after_seconds)
+    stale = or_(
+        DR.status == STATUS_NORMALISING,
+        (DR.status.in_(GOOD_STATUSES)) & DR.metrics["claim"].as_string().is_not(None),
+    ) & (DR.updated_at < cutoff)
+    async with session_factory() as db:
+        ids = list((await db.execute(select(DR.id).where(stale))).scalars())
+    requeued = 0
+    for report_id in ids:
+        async with session_factory() as db:
+            report = (
+                await db.execute(
+                    select(DR).where(DR.id == report_id, stale).with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if report is None:  # heartbeat landed or another worker got there first
+                continue
+            attempts = int((report.metrics or {}).get("attempts") or 0)
+            good = report.status in GOOD_STATUSES
+            if attempts >= max_attempts:
+                reason = f"normaliser crashed {attempts} times"
+                if good:
+                    report.metrics = {
+                        **_without(report.metrics, "claim", "requeue", "attempts"),
+                        "last_error": reason, "last_error_at": _utcnow().isoformat(),
+                    }
+                else:
+                    report.status, report.error = STATUS_FAILED, reason
+                    report.metrics = _without(report.metrics, "claim", "attempts")
+                log.warning("normalise worker: report %s: %s", report_id, reason)
+            else:
+                if not good:
+                    report.status = STATUS_QUEUED
+                report.metrics = _without(report.metrics, "claim")
+                requeued += 1
+            report.updated_at = _utcnow()
+            await db.commit()
+    return requeued
+
+
+async def _heartbeat(session_factory: Any, report_id: uuid.UUID, token: str, interval: float) -> None:
+    """Refresh the claim's `updated_at` every `interval` seconds while a conversion runs, so
+    `requeue_stale` only reclaims rows whose worker is really gone. Stops when the claim is lost."""
+    from sqlalchemy import update
+
+    from tret.db.models import DisclosureReport as DR
+
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            async with session_factory() as db:
+                res = await db.execute(
+                    update(DR).where(DR.id == report_id, DR.metrics["claim"]["token"].as_string() == token)
+                    .values(updated_at=_utcnow()).execution_options(synchronize_session=False)
+                )
+                await db.commit()
+                if not res.rowcount:  # the claim is gone (released, reclaimed or finished)
+                    return
+        except Exception:  # noqa: BLE001 - a missed beat is not fatal
+            log.warning("normalise worker: heartbeat for %s failed", report_id, exc_info=True)
+
+
+async def _stop_beat(beat: asyncio.Task) -> None:
+    """Cancel the heartbeat and wait for it, so no beat is mid-write when the final write starts."""
+    beat.cancel()
+    await asyncio.gather(beat, return_exceptions=True)
+
+
+async def _locked_claimed(db: AsyncSession, report_id: uuid.UUID, token: str) -> DisclosureReport | None:
+    """The report row (locked on Postgres) if the claim `token` still holds it, else None."""
+    from sqlalchemy import select
+
+    from tret.db.models import DisclosureReport as DR
+
+    report = (
+        await db.execute(
+            select(DR).where(DR.id == report_id).with_for_update().execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if report is None or claim_token(report) != token:
+        return None
+    if report.status != STATUS_NORMALISING and report.status not in GOOD_STATUSES:
+        return None
+    return report
+
+
+async def _fail_claim(session_factory: Any, claim: Claim, message: str) -> str:
+    """Record a crash on a held claim: a fresh row becomes `failed`, a good report keeps its status
+    and records `metrics.last_error`. A lost claim is left alone."""
+    async with session_factory() as db:
+        report = await _locked_claimed(db, claim.report_id, claim.token)
+        if report is None:
+            log.warning("normalise worker: lost the claim on %s; not recording %s", claim.report_id, message)
+            return STATUS_FAILED
+        if report.status in GOOD_STATUSES:
+            report.metrics = {
+                **_without(report.metrics, "claim", "requeue", "attempts"),
+                "last_error": message, "last_error_at": _utcnow().isoformat(),
+            }
+        else:
+            report.status, report.error = STATUS_FAILED, message
+            report.metrics = _without(report.metrics, "claim", "attempts")
+        await db.commit()
+        return report.status
+
+
+async def _release_claim(session_factory: Any, claim: Claim) -> None:
+    """Hand a held claim back untouched (shutdown): the row is `queued` again (a good report keeps
+    its status and its pending requeue), the token is cleared and the attempt is not counted."""
+    async with session_factory() as db:
+        report = await _locked_claimed(db, claim.report_id, claim.token)
+        if report is None:
+            return
+        if report.status == STATUS_NORMALISING:
+            report.status = STATUS_QUEUED
+        attempts = max(0, int((report.metrics or {}).get("attempts") or 0) - 1)
+        report.metrics = {**_without(report.metrics, "claim"), "attempts": attempts}
+        report.updated_at = _utcnow()
+        await db.commit()
+
+
+async def _normalise_claimed(
+    session_factory: Any, claim: Claim | uuid.UUID, settings: Any, heartbeat_seconds: float = HEARTBEAT_SECONDS
+) -> str:
+    """Convert one claimed report; returns its final status. Never raises (except cancellation).
+    No database transaction is open during the conversion: claim and read, convert with a
+    heartbeat running, then write in a fresh transaction that only lands if the claim token still
+    holds the row (otherwise the result is discarded)."""
+    from tret.db.models import DisclosureReport, Document
+
+    if not isinstance(claim, Claim):  # an id from claim_next_queued: read its token
+        async with session_factory() as db:
+            held = await db.get(DisclosureReport, claim)
+            claim = Claim(claim, claim_token(held) or "") if held is not None else Claim(claim, "")
+    beat: asyncio.Task | None = None
+    try:
+        async with session_factory() as db:
+            report = await db.get(DisclosureReport, claim.report_id)
+            if report is None or claim_token(report) != claim.token:
+                log.warning("normalise worker: lost the claim on %s before starting", claim.report_id)
+                return STATUS_FAILED
+            document = await db.get(Document, report.document_id)
+            hint = (report.metrics or {}).get("source_kind")
+        if document is None:
+            return await _fail_claim(session_factory, claim, "the document no longer exists")
+        kind = hint if hint in SOURCE_KINDS else document_source(document)
+        if kind is None:
+            return await _fail_claim(
+                session_factory, claim, f"{document.filename!r} is not a PDF or ESEF package"
+            )
+        beat = asyncio.create_task(_heartbeat(session_factory, claim.report_id, claim.token, heartbeat_seconds))
+        result, key, digest = await _convert_document(document, settings, kind)
+        await _stop_beat(beat)
+        async with session_factory() as db:
+            report = await _locked_claimed(db, claim.report_id, claim.token)
+            if report is None:
+                log.warning(
+                    "normalise worker: the claim on %s was lost during conversion; result discarded",
+                    claim.report_id,
+                )
+                return STATUS_FAILED
+            report = await _record_result(db, document, report, result, key, digest, None, None)
+            report.metrics = _without(report.metrics, "claim", "requeue", "attempts")
+            await db.commit()
+            return report.status
+    except Exception as e:  # noqa: BLE001 - the loop must survive
+        log.exception("normalise worker: report %s failed", claim.report_id)
+        try:
+            return await _fail_claim(session_factory, claim, f"{type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001
+            log.exception("normalise worker: could not record the failure of %s", claim.report_id)
+        return STATUS_FAILED
+    finally:
+        if beat is not None:
+            await _stop_beat(beat)
+
+
+async def idle_until_stopped(poll_seconds: float = 5.0) -> None:
+    """The worker while the normaliser setting is off: a sleep-loop that returns promptly on SIGTERM or
+    SIGINT (a process group must not crash-loop over a feature that is simply off)."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[int] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+    try:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=max(poll_seconds, 0.05))
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+
+
+async def run_normalise_worker(
+    *, poll_seconds: float = 5.0, once: bool = False, stale_after_seconds: float = 1800,
+    session_factory: Any = None, settings: Any = None, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    heartbeat_seconds: float = HEARTBEAT_SECONDS, shutdown_grace_seconds: float = SHUTDOWN_GRACE_SECONDS,
+) -> int:
+    """Claim queued reports and normalise them until stopped. SIGTERM or SIGINT lets the current
+    conversion finish for up to `shutdown_grace_seconds`; past that the conversion is abandoned and
+    its row goes back to `queued` (token cleared) before the worker returns. `once` drains what is
+    queued now and returns. Claims whose heartbeat is stale go back to the queue, or to `failed` after
+    `max_attempts` claims. Returns how many reports it processed."""
+    from tret.config import get_settings
+    from tret.db.engine import get_session_factory
+
+    settings = settings or get_settings()
+    if not normaliser_enabled(settings):
+        raise NormaliserDisabledError("TRET_DISCLOSURE_NORMALISER is off")
+    factory = session_factory or get_session_factory()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[int] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):  # not the main thread, or a platform without it
+            pass
+    _SHUTDOWN.clear()
+    done = 0
+    try:
+        while not stop.is_set():
+            try:
+                n = await requeue_stale(factory, stale_after_seconds, max_attempts)
+                if n:
+                    log.warning("normalise worker: requeued %d stale report(s)", n)
+                claim = await claim_next(factory)
+            except Exception:  # noqa: BLE001 - a database blip must not end the worker
+                log.exception("normalise worker: queue read failed")
+                claim = None
+                if once:
+                    break
+            if claim is not None and stop.is_set():  # told to stop while claiming: hand it straight back
+                await _release_claim(factory, claim)
+                log.warning("normalise worker: shutdown, released %s unstarted", claim.report_id)
+                break
+            if claim is None:
+                if once:
+                    break
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            task = asyncio.create_task(_normalise_claimed(factory, claim, settings, heartbeat_seconds))
+            stopper = asyncio.create_task(stop.wait())
+            try:
+                await asyncio.wait({task, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stopper.cancel()
+            if not task.done():  # told to stop mid-conversion: a short grace, then give the row back
+                try:
+                    status = await asyncio.wait_for(asyncio.shield(task), timeout=shutdown_grace_seconds)
+                except asyncio.TimeoutError:
+                    _SHUTDOWN.set()
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:  # noqa: BLE001 - cancelled, or its own failure: either way released below
+                        pass
+                    await _release_claim(factory, claim)
+                    log.warning("normalise worker: shutdown, released %s back to the queue", claim.report_id)
+                    break
+            else:
+                status = task.result()
+            done += 1
+            log.info("normalise worker: %s -> %s", claim.report_id, status)
+    finally:
+        # `_SHUTDOWN` stays set on purpose: the abandoned conversion thread polls it (every 0.25 s) to
+        # kill its child, and clearing it here would race that poll. The next worker start clears it.
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+    return done

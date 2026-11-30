@@ -325,6 +325,9 @@ class Settings(BaseSettings):
     # tables, stored in the blob store. `off` (default) disables the service, the
     # CLI and the /api/disclosure-reports routes (404).
     disclosure_normaliser: Literal["off", "on"] = "off"
+    # Where `enqueue_normalise` converts a report. `inline` (default): in the caller, straight away.
+    # `worker`: only queue it; `tret disclosure normalise-worker` (a separate machine) converts it.
+    disclosure_normaliser_where: Literal["inline", "worker"] = "inline"
     # Table pages are converted with docling (the optional `normalise` extra) in
     # short-lived child processes. `auto` uses it when importable and otherwise
     # keeps the pdftotext text with the tables marked unstructured; `off` never
@@ -360,6 +363,10 @@ class Settings(BaseSettings):
     # `off` (default): the /api/eval/jury routes are a 404 (jury preview and per-pass freeze,
     # docs/disclosure-evaluation.md). The operator CLI `tret eval jury-preview` is not gated.
     eval_jury: Literal["off", "on"] = "off"
+    # Comma-separated full workspace UUIDs allowed to use the evaluation HTTP surfaces (/api/eval/*, the report
+    # extraction and peer taxonomy routes). Empty (default): every workspace. A workspace outside a non-empty
+    # list gets the same 404 as a feature that is off. The CLI is not restricted. See `eval_workspace_allowed`.
+    eval_workspaces: str = ""
     # `off` (default): the /api/eval/tournaments routes are a 404 (Engine 1 pairwise tournament).
     # A tournament also needs `eval_jury` on: it seats its jury through the same freeze.
     # `eval_tournament_concurrency` is how many juror calls run at once (they wait on the
@@ -1420,6 +1427,16 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def eval_workspace_allowed(workspace_id) -> bool:
+    """True when `workspace_id` may use the evaluation HTTP surfaces: the `eval_workspaces` list is empty
+    (every workspace) or names it. Entries are full UUIDs, compared case-insensitively and without dashes."""
+    raw = (getattr(get_settings(), "eval_workspaces", "") or "").strip()
+    if not raw:
+        return True
+    norm = lambda v: str(v).strip().lower().replace("-", "")  # noqa: E731
+    return norm(workspace_id) in {norm(x) for x in raw.split(",") if x.strip()}
 
 
 class InsecureConfigError(RuntimeError):

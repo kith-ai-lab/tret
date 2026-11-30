@@ -37,8 +37,13 @@ import {
   type EvalRatingRow,
   type EvalTournament,
   type EvalTournamentDetail,
+  type TriadDraft,
+  type TriadModuleResult,
+  type TriadRegime,
+  type TriadRun,
 } from '../api/client'
 import { useConfirm } from '../components/shared/ConfirmDialog'
+import { Modal } from '../components/shared/Modal'
 import { formatCost, formatDateTime } from '../components/shared/format'
 import { ListDetail, ListItem } from '../components/shared/ListDetail'
 import { type Column, MonoTable, QueryError } from '../components/shared/MonoTable'
@@ -50,11 +55,16 @@ import { StatusBadge } from '../components/shared/StatusBadge'
  *  (App.tsx) is hidden by the same probe. */
 const POLL_MS = 10_000
 const DIAG_POLL_MS = 30_000
+const DRAFT_POLL_MS = 5_000
 
-type Section = 'tournaments' | 'credibility' | 'divergence'
+type Section = 'tournaments' | 'credibility' | 'divergence' | 'drafts'
 
+const DRAFT_ACTIVE = ['queued', 'normalising', 'normalised', 'extracting']
+
+/** A probe that says "feature off": a 404/403, or a 200 that is not JSON at all (the SPA's catch-all
+ *  answers an unmounted route with index.html, and `res.json()` then throws a SyntaxError). */
 function isGone(e: unknown): boolean {
-  return e instanceof ApiError && (e.status === 404 || e.status === 403)
+  return (e instanceof ApiError && (e.status === 404 || e.status === 403)) || e instanceof SyntaxError
 }
 
 export function Evaluation() {
@@ -71,19 +81,33 @@ export function Evaluation() {
     refetchInterval: (q) => (q.state.data?.passes.some((p) => p.status === 'running' && !p.stalled) ? POLL_MS : false),
   })
   const divQuery = useQuery({ queryKey: ['eval-div-sets'], queryFn: api.evalDivSets, retry: false })
+  const draftsQuery = useQuery({
+    queryKey: ['triad-drafts'],
+    queryFn: api.triadDrafts,
+    retry: false,
+    refetchInterval: (q) => (q.state.data?.drafts.some((d) => DRAFT_ACTIVE.includes(d.status)) ? DRAFT_POLL_MS : false),
+  })
   const [chosen, setChosen] = useState<Section | null>(null)
 
-  if (listQuery.isLoading || credQuery.isLoading || divQuery.isLoading) return <div className="empty pulse">Loading evaluation…</div>
+  if (listQuery.isLoading || credQuery.isLoading || divQuery.isLoading || draftsQuery.isLoading) return <div className="empty pulse">Loading evaluation…</div>
 
   const sections: Section[] = []
   const tournamentsFailed = listQuery.isError && !isGone(listQuery.error)
   if (listQuery.data || tournamentsFailed) sections.push('tournaments')
   if (credQuery.data) sections.push('credibility')
   if (divQuery.data) sections.push('divergence')
+  if (draftsQuery.data) sections.push('drafts')
   if (sections.length === 0) {
     // Both features off (404) or not allowed (403): leave rather than render an error.
-    if (isGone(listQuery.error) && isGone(credQuery.error) && isGone(divQuery.error)) return <Navigate to="/" replace />
-    const failed = !isGone(listQuery.error) ? listQuery : !isGone(credQuery.error) ? credQuery : divQuery
+    if (isGone(listQuery.error) && isGone(credQuery.error) && isGone(divQuery.error) && isGone(draftsQuery.error))
+      return <Navigate to="/" replace />
+    const failed = !isGone(listQuery.error)
+      ? listQuery
+      : !isGone(credQuery.error)
+        ? credQuery
+        : !isGone(divQuery.error)
+          ? divQuery
+          : draftsQuery
     return (
       <div className="eval-page">
         <QueryError error={failed.error} what="evaluation" />
@@ -108,7 +132,7 @@ export function Evaluation() {
               className={`tab${section === k ? ' active' : ''}`}
               onClick={() => setChosen(k)}
             >
-              {k === 'tournaments' ? 'Tournaments' : k === 'credibility' ? 'Credibility' : 'Divergence'}
+              {k === 'tournaments' ? 'Tournaments' : k === 'credibility' ? 'Credibility' : k === 'divergence' ? 'Divergence' : 'Drafts'}
             </button>
           ))}
         </div>
@@ -124,6 +148,7 @@ export function Evaluation() {
       )}
       {section === 'credibility' && credQuery.data && <CredibilitySection passes={credQuery.data.passes} />}
       {section === 'divergence' && divQuery.data && <DivergenceSection sets={divQuery.data} />}
+      {section === 'drafts' && draftsQuery.data && <DraftsSection drafts={draftsQuery.data.drafts} />}
     </div>
   )
 }
@@ -2987,6 +3012,552 @@ function CritiqueCard({ setId, check, locked, progress, onDone }: { setId: strin
           {rev.from_reading_list != null && <div className="fine-print">{rev.from_reading_list ? 'From the reading list' : 'Random pick'}</div>}
           {check.status === 'done' && check.agreement != null && <div className="fine-print">agreement {num(check.agreement)}</div>}
         </div>
+      )}
+    </div>
+  )
+}
+
+// ── Drafts (Triad runtime) ───────────────────────────────────────────────
+// A client's private draft is placed against a completed tournament's peer
+// pool by short triad comparisons. Routes live under /api/triad (tret-cloud).
+
+const TRIAD_PRIVACY_NOTE =
+  "A draft is private to this workspace and is never added to any peer pool. Bands are provisional while the peer pool's page maps are drafts."
+
+const REGIMES: TriadRegime[] = ['csrd', 'uk', 'us', 'other']
+
+function bandName(kind: 'decile' | 'quintile'): string {
+  return kind === 'decile' ? 'Decile' : 'Quintile'
+}
+
+function bandRange(m: TriadModuleResult): string {
+  return m.floor_band === m.ceiling_band ? `${bandName(m.band_kind)} ${m.floor_band}` : `${bandName(m.band_kind)} ${m.floor_band}–${m.ceiling_band}`
+}
+
+function DraftsSection({ drafts }: { drafts: TriadDraft[] }) {
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const selected = drafts.find((d) => d.id === selectedId) ?? null
+
+  useEffect(() => {
+    if (selectedId && !drafts.some((d) => d.id === selectedId)) setSelectedId(null)
+  }, [drafts, selectedId])
+
+  const columns: Column<TriadDraft>[] = [
+    { key: 'filename', header: 'File', render: (d) => d.filename },
+    { key: 'company', header: 'Company', render: (d) => d.company || '—' },
+    {
+      key: 'status',
+      header: 'Status',
+      render: (d) => (
+        <>
+          <StatusBadge status={d.status} />
+          {(d.status === 'failed' || d.status === 'quarantined') && d.error && <div className="error-text">{d.error}</div>}
+        </>
+      ),
+    },
+    { key: 'modules', header: 'Modules found', render: (d) => (d.modules_found.length ? d.modules_found.join(', ') : '—') },
+    { key: 'created', header: 'Created', render: (d) => formatDateTime(d.created_at) },
+  ]
+
+  return (
+    <>
+      <div className="view-sub">
+        Drafts: upload a client's draft report and estimate where it sits against a completed tournament's peers. {TRIAD_PRIVACY_NOTE}
+      </div>
+      <DraftUploadForm onUploaded={(d) => setSelectedId(d.id)} />
+      <div style={{ marginTop: 16 }}>
+        <MonoTable
+          columns={columns}
+          rows={drafts}
+          rowKey={(d) => d.id}
+          rowLabel={(d) => `Open draft ${d.filename}`}
+          onRowClick={(d) => setSelectedId(d.id)}
+          empty="No drafts yet. Upload a PDF or ESEF zip above."
+        />
+      </div>
+      {selected && <DraftDetail key={selected.id} draft={selected} onDeleted={() => setSelectedId(null)} />}
+    </>
+  )
+}
+
+function DraftUploadForm({ onUploaded }: { onUploaded: (d: TriadDraft) => void }) {
+  const queryClient = useQueryClient()
+  const [file, setFile] = useState<File | null>(null)
+  const [regime, setRegime] = useState<TriadRegime | ''>('')
+  const [nace, setNace] = useState('')
+  const [company, setCompany] = useState('')
+  const [aliases, setAliases] = useState('')
+  const [domains, setDomains] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [inputKey, setInputKey] = useState(0)
+  const upload = useMutation({
+    mutationFn: () =>
+      api.triadUploadDraft(file as File, {
+        company: company.trim(),
+        aliases: aliases.trim() || undefined,
+        domains: domains.trim() || undefined,
+        regime: regime || undefined,
+        nace_division: nace.trim() || undefined,
+      }),
+    onMutate: () => setError(null),
+    onSuccess: (d) => {
+      void queryClient.invalidateQueries({ queryKey: ['triad-drafts'] })
+      setFile(null)
+      setNace('')
+      setRegime('')
+      setCompany('')
+      setAliases('')
+      setDomains('')
+      setInputKey((k) => k + 1)
+      onUploaded(d)
+    },
+    onError: (e) => setError(errorText(e)),
+  })
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-end' }}>
+      <div className="field" style={{ flex: '1 1 260px' }}>
+        <label className="mono-label" htmlFor="draft-file">
+          Draft report (PDF or ESEF zip)
+        </label>
+        <input
+          key={inputKey}
+          id="draft-file"
+          type="file"
+          accept=".pdf,.zip,application/pdf,application/zip"
+          onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+        />
+      </div>
+      <div className="field" style={{ width: 200 }}>
+        <label className="mono-label" htmlFor="draft-company">
+          Company name
+        </label>
+        <input
+          id="draft-company"
+          type="text"
+          required
+          maxLength={200}
+          placeholder="Masked in the draft's text"
+          value={company}
+          onChange={(e) => setCompany(e.target.value)}
+        />
+      </div>
+      <div className="field" style={{ width: 200 }}>
+        <label className="mono-label" htmlFor="draft-aliases">
+          Other names or tickers (optional)
+        </label>
+        <input id="draft-aliases" type="text" placeholder="comma-separated" value={aliases} onChange={(e) => setAliases(e.target.value)} />
+      </div>
+      <div className="field" style={{ width: 200 }}>
+        <label className="mono-label" htmlFor="draft-domains">
+          Domains (optional)
+        </label>
+        <input id="draft-domains" type="text" placeholder="e.g. acme.com" value={domains} onChange={(e) => setDomains(e.target.value)} />
+      </div>
+      <div className="field" style={{ width: 140 }}>
+        <label className="mono-label" htmlFor="draft-regime">
+          Regime (optional)
+        </label>
+        <select id="draft-regime" value={regime} onChange={(e) => setRegime(e.target.value as TriadRegime | '')}>
+          <option value="">other</option>
+          {REGIMES.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="field" style={{ width: 180 }}>
+        <label className="mono-label" htmlFor="draft-nace">
+          NACE division (optional)
+        </label>
+        <input id="draft-nace" type="text" maxLength={8} placeholder="e.g. 64" value={nace} onChange={(e) => setNace(e.target.value)} />
+      </div>
+      <button className="btn btn-primary" disabled={!file || !company.trim() || upload.isPending} onClick={() => upload.mutate()}>
+        {upload.isPending ? 'Uploading…' : 'Upload draft'}
+      </button>
+      <div className="view-sub" style={{ flexBasis: '100%', margin: 0 }}>
+        Uploading starts extraction straight away. It runs a model call and is billed to this workspace.
+      </div>
+      {error && (
+        <div className="error-text" role="alert" style={{ flexBasis: '100%' }}>
+          {error}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DraftDetail({ draft, onDeleted }: { draft: TriadDraft; onDeleted: () => void }) {
+  const queryClient = useQueryClient()
+  const confirm = useConfirm()
+  const [error, setError] = useState<string | null>(null)
+  const del = useMutation({
+    mutationFn: () => api.triadDeleteDraft(draft.id),
+    onMutate: () => setError(null),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['triad-drafts'] })
+      onDeleted()
+    },
+    onError: (e) => setError(errorText(e)),
+  })
+  const onDelete = async () => {
+    const ok = await confirm({
+      title: 'Delete draft',
+      message: `Delete "${draft.filename}" and its run results? This cannot be undone.`,
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (ok) del.mutate()
+  }
+  const ready = draft.status === 'ready'
+  return (
+    <div style={{ marginTop: 20 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        <strong className="mono-label">{draft.filename}</strong>
+        <StatusBadge status={draft.status} />
+        <button className="btn btn-reject btn-sm" disabled={del.isPending} onClick={onDelete}>
+          Delete
+        </button>
+      </div>
+      <div className="fine-print">
+        regime {draft.regime} · NACE {draft.nace_division ?? 'unknown'} · modules {draft.modules_found.join(', ') || 'none yet'}
+      </div>
+      <div className="fine-print">{TRIAD_PRIVACY_NOTE}</div>
+      {error && (
+        <div className="error-text" role="alert" style={{ marginTop: 8 }}>
+          {error}
+        </div>
+      )}
+      {draft.error && <div className="error-text">{draft.error}</div>}
+      {ready ? (
+        <>
+          <DraftEstimate draftId={draft.id} />
+          <DraftRuns draft={draft} />
+        </>
+      ) : (
+        !draft.error && <div className="fine-print">Estimates and runs unlock when the draft is ready.</div>
+      )}
+    </div>
+  )
+}
+
+function DraftEstimate({ draftId }: { draftId: string }) {
+  const q = useQuery({ queryKey: ['triad-estimate', draftId], queryFn: () => api.triadEstimate(draftId), retry: false })
+  if (q.isLoading) return <div className="empty pulse">Estimating…</div>
+  if (q.isError || !q.data) return <QueryError error={q.error} what="the estimate" />
+  const e = q.data
+  return (
+    <div style={{ marginTop: 14 }}>
+      <strong className="mono-label">Estimate</strong>
+      <MonoTable
+        columns={[
+          { key: 'module', header: 'Module', render: (m) => m.module },
+          { key: 'pool', header: 'Peer pool', render: (m) => `${m.pool_key} (${m.n_pool})` },
+          { key: 'triads', header: 'Triads', align: 'right', render: (m) => m.est_triads },
+          { key: 'cost', header: 'Est. cost', align: 'right', render: (m) => money(m.est_cost_usd) },
+        ]}
+        rows={e.modules}
+        rowKey={(m) => m.module}
+        empty="No module can be placed yet."
+      />
+      <div className="fine-print">
+        Engine 2 {money(e.engine2_est_cost_usd)} · total {money(e.total_est_cost_usd)}. Nothing is spent until you start a run.
+      </div>
+      {e.missing.length > 0 && (
+        <div className="fine-print">
+          Not placeable: {e.missing.map((m) => `${m.module} (${m.reason.replace(/_/g, ' ')})`).join(', ')}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DraftRuns({ draft }: { draft: TriadDraft }) {
+  const queryClient = useQueryClient()
+  const confirm = useConfirm()
+  const [budget, setBudget] = useState('5')
+  const [triads, setTriads] = useState('4')
+  const [engine2, setEngine2] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const runsQuery = useQuery({
+    queryKey: ['triad-runs', draft.id],
+    queryFn: () => api.triadRuns(draft.id),
+    retry: false,
+    refetchInterval: (q) => (q.state.data?.runs.some((r) => r.status === 'running') ? DRAFT_POLL_MS : false),
+  })
+  const start = useMutation({
+    mutationFn: (b: { budget_usd: number; triads_per_module: number; engine2: boolean }) => api.triadStartRun({ draft_id: draft.id, ...b }),
+    onMutate: () => setError(null),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['triad-runs', draft.id] }),
+    onError: (e) => setError(errorText(e)),
+  })
+  const budgetNum = Number(budget)
+  const triadsNum = Number(triads)
+  const valid = Number.isFinite(budgetNum) && budgetNum > 0 && Number.isInteger(triadsNum) && triadsNum >= 1 && triadsNum <= 12
+  const onStart = async () => {
+    const ok = await confirm({
+      title: 'Start triad run',
+      message: `Place "${draft.filename}" with ${triadsNum} triads per module${engine2 ? ' plus an Engine 2 credibility review' : ''}. This spends jury budget; spending stops at ${money(budgetNum)}.`,
+      confirmLabel: 'Start run',
+    })
+    if (ok) start.mutate({ budget_usd: budgetNum, triads_per_module: triadsNum, engine2 })
+  }
+  return (
+    <div style={{ marginTop: 14 }}>
+      <strong className="mono-label">Run</strong>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-end' }}>
+        <div className="field" style={{ width: 140 }}>
+          <label className="mono-label" htmlFor="triad-budget">
+            Budget (USD)
+          </label>
+          <input id="triad-budget" type="number" min={0} step="0.5" value={budget} onChange={(e) => setBudget(e.target.value)} />
+        </div>
+        <div className="field" style={{ width: 160 }}>
+          <label className="mono-label" htmlFor="triad-n">
+            Triads per module
+          </label>
+          <input id="triad-n" type="number" min={1} max={12} step={1} value={triads} onChange={(e) => setTriads(e.target.value)} />
+        </div>
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <input type="checkbox" checked={engine2} onChange={(e) => setEngine2(e.target.checked)} /> Engine 2 credibility review
+        </label>
+        <button className="btn btn-primary" disabled={!valid || start.isPending} onClick={onStart}>
+          Start run
+        </button>
+      </div>
+      {error && (
+        <div className="error-text" role="alert" style={{ marginTop: 8 }}>
+          {error}
+        </div>
+      )}
+      <div style={{ marginTop: 14 }}>
+        <strong className="mono-label">Runs</strong>
+        {runsQuery.isLoading && <div className="empty pulse">Loading runs…</div>}
+        {runsQuery.isError && <QueryError error={runsQuery.error} what="the runs" />}
+        {runsQuery.data && runsQuery.data.runs.length === 0 && <div className="empty">No runs yet.</div>}
+        {runsQuery.data?.runs.map((r) => (
+          <TriadRunCard key={r.id} run={r} draftId={draft.id} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function TriadRunCard({ run, draftId }: { run: TriadRun; draftId: string }) {
+  const queryClient = useQueryClient()
+  const confirm = useConfirm()
+  const [open, setOpen] = useState(run.status === 'running')
+  const [error, setError] = useState<string | null>(null)
+  const refresh = (r: TriadRun) => {
+    queryClient.setQueryData<{ runs: TriadRun[] }>(['triad-runs', draftId], (old) => ({
+      runs: (old?.runs ?? []).map((x) => (x.id === r.id ? r : x)),
+    }))
+    void queryClient.invalidateQueries({ queryKey: ['triad-runs', draftId] })
+  }
+  const cancel = useMutation({
+    mutationFn: () => api.triadCancelRun(run.id),
+    onMutate: () => setError(null),
+    onSuccess: refresh,
+    onError: (e) => setError(errorText(e)),
+  })
+  const resume = useMutation({
+    mutationFn: (budget_usd: number) => api.triadResumeRun(run.id, { budget_usd }),
+    onMutate: () => setError(null),
+    onSuccess: refresh,
+    onError: (e) => setError(errorText(e)),
+  })
+  const onCancel = async () => {
+    const ok = await confirm({
+      title: 'Cancel run',
+      message: 'Stop after the current call? Triads already judged are kept.',
+      confirmLabel: 'Cancel run',
+      cancelLabel: 'Keep running',
+      destructive: true,
+    })
+    if (ok) cancel.mutate()
+  }
+  const [resumeOpen, setResumeOpen] = useState(false)
+  const [resumeBudget, setResumeBudget] = useState('')
+  const resumeNum = Number(resumeBudget)
+  const resumeValid = resumeBudget.trim() !== '' && Number.isFinite(resumeNum) && resumeNum > run.spent_usd
+  const onResume = () => {
+    setResumeBudget(String(run.budget_usd))
+    setResumeOpen(true)
+  }
+  const onResumeConfirm = () => {
+    if (!resumeValid) return
+    setResumeOpen(false)
+    resume.mutate(resumeNum)
+  }
+  return (
+    <div className="card" style={{ marginTop: 8, padding: 10 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        <button className="btn btn-sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? 'Hide' : 'Show'}
+        </button>
+        <StatusBadge status={run.status} />
+        <span className="fine-print">
+          {formatDateTime(run.created_at)} · spent {money(run.spent_usd)} of {money(run.budget_usd)}
+        </span>
+        {run.status === 'running' && (
+          <button className="btn btn-reject btn-sm" disabled={cancel.isPending} onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+        {run.status === 'paused' && (
+          <button className="btn btn-sm" disabled={resume.isPending} onClick={onResume}>
+            Resume
+          </button>
+        )}
+      </div>
+      <Modal
+        open={resumeOpen}
+        onClose={() => setResumeOpen(false)}
+        title="Resume run"
+        width={480}
+        footer={
+          <div className="confirm-actions">
+            <button type="button" className="btn" onClick={() => setResumeOpen(false)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" disabled={!resumeValid} onClick={onResumeConfirm}>
+              Resume
+            </button>
+          </div>
+        }
+      >
+        <p className="confirm-message">
+          Continue this run. This spends jury budget: {money(run.spent_usd)} is spent so far, and spending stops at the budget below.
+        </p>
+        <div className="field" style={{ width: 180 }}>
+          <label className="mono-label" htmlFor={`triad-resume-budget-${run.id}`}>
+            Budget (USD)
+          </label>
+          <input
+            id={`triad-resume-budget-${run.id}`}
+            type="number"
+            min={run.spent_usd}
+            step="0.5"
+            value={resumeBudget}
+            onChange={(e) => setResumeBudget(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onResumeConfirm()
+            }}
+          />
+        </div>
+        {!resumeValid && <div className="error-text">The budget must be more than the {money(run.spent_usd)} already spent.</div>}
+      </Modal>
+      {run.error && <div className="error-text">{run.error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
+      {open && (
+        <div style={{ marginTop: 8 }}>
+          <MonoTable
+            columns={[
+              { key: 'module', header: 'Module', render: (m: TriadModuleResult) => m.module },
+              {
+                key: 'range',
+                header: 'Floor–ceiling',
+                render: (m: TriadModuleResult) => (
+                  <strong>
+                    {bandRange(m)}
+                  </strong>
+                ),
+              },
+              {
+                key: 'move',
+                header: 'Start → band',
+                render: (m: TriadModuleResult) => `${m.start_band} → ${m.band}`,
+              },
+              { key: 'triads', header: 'Triads', align: 'right', render: (m: TriadModuleResult) => `${m.triads_done}/${m.triads_planned}` },
+              {
+                key: 'rating',
+                header: 'Rating (90%)',
+                render: (m: TriadModuleResult) => `${num(m.rating, 0)} (${num(m.lo90, 0)}–${num(m.hi90, 0)})`,
+              },
+            ]}
+            rows={run.modules}
+            rowKey={(m) => m.module}
+            empty="No module results yet."
+          />
+          {run.modules.map((m) => (
+            <TriadRows key={m.module} m={m} />
+          ))}
+          {run.engine2 && <Engine2Card e={run.engine2} />}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function TriadRows({ m }: { m: TriadModuleResult }) {
+  if (m.triads.length === 0) return null
+  return (
+    <details style={{ marginTop: 8 }}>
+      <summary className="mono-label">
+        {m.module}: {m.triads.length} triad{m.triads.length === 1 ? '' : 's'} (pool {m.pool_key}, {m.n_pool} reports)
+      </summary>
+      <MonoTable
+        columns={[
+          {
+            key: 'peers',
+            header: 'Peers',
+            render: (t) => t.peers.map((p) => `${p.company} (${bandName(m.band_kind)} ${p.band})`).join(' vs '),
+          },
+          {
+            key: 'order',
+            header: 'Ranking (best first)',
+            render: (t) =>
+              t.order
+                ? t.order.map((o) => (o === 'draft' ? 'draft' : t.peers[o === 'peer1' ? 0 : 1]?.company ?? o)).join(' > ')
+                : '—',
+          },
+          { key: 'conf', header: 'Confidence', render: (t) => t.confidence },
+          { key: 'status', header: 'Status', render: (t) => t.status },
+          { key: 'cost', header: 'Cost', align: 'right', render: (t) => money(t.cost_usd) },
+        ]}
+        rows={m.triads.map((t, i) => ({ ...t, idx: i }))}
+        rowKey={(t) => String(t.idx)}
+      />
+    </details>
+  )
+}
+
+function Engine2Card({ e }: { e: NonNullable<TriadRun['engine2']> }) {
+  return (
+    <div className="card" style={{ marginTop: 10, padding: 10 }}>
+      <strong className="mono-label">Engine 2 credibility review</strong> <StatusBadge status={e.status} />
+      {e.credibility_score != null && (
+        <div>
+          <strong>{num(e.credibility_score, 1)}</strong> / 10
+        </div>
+      )}
+      {e.summary && <p>{e.summary}</p>}
+      {e.pushbacks && e.pushbacks.length > 0 && (
+        <>
+          <div className="mono-label">Pushbacks</div>
+          <ul>
+            {e.pushbacks.map((p, i) => (
+              <li key={i}>
+                {p.pushback}
+                <div className="fine-print">Evidence: {p.evidence}</div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {e.story_breaks && e.story_breaks.length > 0 && (
+        <>
+          <div className="mono-label">Story breaks</div>
+          <ul>
+            {e.story_breaks.map((b, i) => (
+              <li key={i}>{b}</li>
+            ))}
+          </ul>
+        </>
       )}
     </div>
   )

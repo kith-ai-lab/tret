@@ -498,25 +498,35 @@ def mask_names(text: str, names: list[str], domains: Iterable[str] = ()) -> str:
     return mask_names_with_count(text, names, domains)[0]
 
 
-def build_juror_messages(module: Module, text_1: str, text_2: str) -> tuple[str, str]:
-    """(system, user) messages asking which of two texts is the better disclosure of the module."""
+def topic_block(module: Module) -> str:
+    """The module's topic, definition and include/exclude lists as prompt text (shared with the triad prompt)."""
     topic = [f"Topic: {module.title}", f"Definition: {module.definition}"]
     if module.include:
         topic.append("Counts as part of the topic:\n" + "\n".join(f"- {s}" for s in module.include))
     if module.exclude:
         topic.append("Does not count as part of the topic:\n" + "\n".join(f"- {s}" for s in module.exclude))
+    return "\n".join(topic)
+
+
+CRITERIA = (
+    "\n\nJudge by these criteria, in this order:\n"
+    "1. Specificity: named assets, sites, figures, dates and units.\n"
+    "2. Verifiability: sources, methods, baselines, assurance.\n"
+    "3. Decision-usefulness: targets with baselines and interim milestones, capex tied to plans, "
+    "quantified exposures.\n"
+    "4. Candour: shortfalls, risks and uncertainties stated plainly.\n\n"
+)
+
+
+def build_juror_messages(module: Module, text_1: str, text_2: str) -> tuple[str, str]:
+    """(system, user) messages asking which of two texts is the better disclosure of the module."""
     system = (
         "You are an expert reviewer of corporate sustainability and climate disclosures. You are shown "
         "two extracts, Text 1 and Text 2, from different company reports. Decide which one is the better "
         "disclosure of the topic below.\n\n"
-        + "\n".join(topic)
-        + "\n\nJudge by these criteria, in this order:\n"
-        "1. Specificity: named assets, sites, figures, dates and units.\n"
-        "2. Verifiability: sources, methods, baselines, assurance.\n"
-        "3. Decision-usefulness: targets with baselines and interim milestones, capex tied to plans, "
-        "quantified exposures.\n"
-        "4. Candour: shortfalls, risks and uncertainties stated plainly.\n\n"
-        "Rules:\n"
+        + topic_block(module)
+        + CRITERIA
+        + "Rules:\n"
         "- Length is not quality. A longer text is not better because it is longer.\n"
         "- Repetition, aspiration without numbers, marketing language and generic statements count "
         "against a text.\n"
