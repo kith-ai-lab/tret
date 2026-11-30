@@ -41,3 +41,13 @@ def pytest_collection_modifyitems(config, items) -> None:
     for item in items:
         if "live" in item.keywords:
             item.add_marker(skip_live)
+
+
+@pytest.fixture(autouse=True)
+def _clear_normaliser_shutdown():
+    """The normaliser worker leaves its shutdown flag set on purpose (an abandoned conversion thread
+    still polls it); a test that triggers it must not make later tests' conversions abort."""
+    from tret.services import normalise
+
+    yield
+    normalise._SHUTDOWN.clear()

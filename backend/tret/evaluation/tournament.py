@@ -127,6 +127,19 @@ CANCELLABLE = ("draft", "running", "paused")
 REFITTABLE = ("completed", "failed", "paused", "cancelled")  # an unfinished one is fitted as `partial`
 # A run that failed with one of these kinds could not reach its frozen model at all.
 OUTAGE_KINDS = ("unroutable", "frozen_outside_policy", "not_in_freeze")
+
+
+def run_outage(run: Any) -> str | None:
+    """Why a juror run that did not complete is an outage rather than the item's fault: "credits" when
+    the run never started (the pre-run gate refused it: credits or a limit), "juror_unavailable" when
+    its error kind is one of `OUTAGE_KINDS`, else None. Shared with `triad.judge_triad`."""
+    if run.started_at is None:
+        return "credits"
+    if (run.error or "").split(":", 1)[0] in OUTAGE_KINDS:
+        return "juror_unavailable"
+    return None
+
+
 PAUSE_REASONS = ("position_bias", "budget", "credits", "juror_unavailable", "juror_failures", "match_failures", "restart", "interrupted",
                  "length_bias", "low_agreement", "anchor_drift", "jury_degraded")
 
@@ -1537,10 +1550,7 @@ class _Runner:
                 values.update(cost_usd=cost, input_tokens=run.input_tokens or 0, output_tokens=run.output_tokens or 0)
                 verdict = strength = rationale = None
                 if run.status != "completed":
-                    if run.started_at is None:  # the pre-run gate refused: credits or a limit
-                        outage = "credits"
-                    elif (run.error or "").split(":", 1)[0] in OUTAGE_KINDS:
-                        outage = "juror_unavailable"
+                    outage = run_outage(run)
                 if run.status != "completed" or profile is None or profile.payload is None:
                     error = error or run.error or f"run {run.status}"
                 elif profile.answered_by != m.juror_model:

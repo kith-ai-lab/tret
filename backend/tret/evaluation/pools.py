@@ -256,6 +256,8 @@ async def _candidates(
         if not (rm.present and rm.text_key):
             continue
         t = targets.get(ex.batch_target_id) if ex.batch_target_id else None
+        if t is None and ex.batch_target_id is None:
+            continue  # extracted outside any batch (a client draft): never a peer, and never displaces one in `_dedupe`
         if allowed is not None and (t is None or t.collection_id not in allowed):
             continue
         chosen.append((rm, ex, t))

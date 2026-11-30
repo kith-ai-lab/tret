@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.api.auth import current_user
-from tret.api.workspace import WorkspaceContext, current_workspace, require_workspace_approver
+from tret.api.workspace import WorkspaceContext, current_workspace, require_workspace_approver, require_eval_workspace
 from tret.config import get_settings
 from tret.db.engine import get_db
 from tret.evaluation import jury
@@ -30,7 +30,7 @@ def _require_enabled() -> None:
         raise HTTPException(404, "Not found")
 
 
-router = APIRouter(prefix="/api/eval/jury", tags=["eval-jury"], dependencies=[Depends(_require_enabled)])
+router = APIRouter(prefix="/api/eval/jury", tags=["eval-jury"], dependencies=[Depends(_require_enabled), Depends(require_eval_workspace)])
 
 
 class JuryIn(BaseModel):

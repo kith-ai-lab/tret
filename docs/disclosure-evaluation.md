@@ -85,6 +85,48 @@ When a report's company has no `sec_sic` or `manual` classification, the extract
 stored as an `extractor` row in `company_classifications` (key: cik, lei or ticker, else the target
 slug) with its confidence and evidence `{document_id, page, block}`.
 
+### Normaliser worker queue
+
+`TRET_DISCLOSURE_NORMALISER_WHERE` (`inline` by default, or `worker`) says where a queued report is
+converted. `services/normalise.py::enqueue_normalise(session, document, *, force=False, settings=None,
+source_kind=None)` creates or reuses the document's `DisclosureReport` with `status="queued"` and converts
+nothing in `worker` mode; in `inline` mode it converts at once, as `normalise_document` does. A forced
+requeue of a good (`normalised`/`quarantined`) report keeps its status and Markdown and only sets
+`metrics.requeue`. `source_kind="pdf"|"esef"` (default `None` keeps detection by filename and
+`meta.provenance`) tells the normaliser how to read a document detection would refuse, such as a `.zip` or
+`.xbri` ESEF draft uploaded without `esef_filing` provenance. The choice is kept on the report row
+(`metrics.source_kind`) so the worker uses it; the document's own `meta.provenance` is never touched.
+
+`tret disclosure normalise-worker [--once] [--poll SECONDS]` is the worker. Claiming is one transaction:
+`SELECT ... FOR UPDATE SKIP LOCKED` picks the candidate (first-time `queued` rows before forced reruns, then
+oldest first), then a conditional `UPDATE` repeats the claimable condition, so two workers never take one row
+(sqlite tests: the loser's `UPDATE` matches nothing and it picks again). The claim writes a random token and
+an attempt count into `metrics` and starts the heartbeat in `updated_at`. While a conversion runs no
+transaction is open; a heartbeat task refreshes `updated_at` every minute only while its token still holds
+the row, and is stopped before the final write, which lands only if the token still holds the row (otherwise
+the result is discarded). A claim whose heartbeat is older than 30 minutes goes back to the queue, and a row
+claimed three times without finishing ends `failed` ("normaliser crashed 3 times"; a good report just records
+`metrics.last_error`). A conversion that raises is recorded as a failure and the loop carries on.
+
+On SIGTERM or SIGINT the worker lets the current conversion finish for up to 20 s, then abandons it: the
+conversion child is killed, the row is released back to `queued` (token cleared, attempt not counted) and the
+process exits. A claim made while stopping is released at once. While `TRET_DISCLOSURE_NORMALISER` is off the
+worker does not exit: it logs one warning and idles (still honouring SIGTERM), so a process group does not
+crash-loop; exit code 2 stays for bad arguments. Batch normalisation (`tret disclosure normalise`) is
+unchanged and always inline.
+
+### One report outside a batch
+
+`evaluation/extract_one.py::extract_report(db, *, workspace_id, report_id, model_policy=None,
+created_by=None, services=None)` runs the same extractor on one normalised report with no batch and no
+batch target, as a real `Run` through `engine/direct.execute_direct` (cost caps, the billing pre-run
+gate, post-run hooks, energy and the runs UI apply as for a batch). It returns the run id and runs in the
+background; poll `extraction_status(db, report_id, run_id=...)` (`running`, `extracted`, `partial`,
+`interrupted` (cancelled by a shutdown, safe to retry), `failed`, `none`). One extraction per report at a
+time: a second call while one is queued or running is refused with 409. The app's shutdown drains them, then
+cancels what is left (run `cancelled`, error `interrupted by shutdown`). The result has no batch target, and the peer pools only read extractions that belong
+to one, so such a report (a client draft) is never a pool member and never displaces a peer.
+
 ## Tables and API
 
 `report_extractions` (one per report, extractor version and module set: metadata, windows, issues,
@@ -168,6 +210,13 @@ Engine 1 judges pairs of report modules with a jury (one juror per match, rotate
 families, plus a 10% double-judged sample); Engine 2 makes one sealed call. Both must run on models
 chosen by the router, shown before any spend, and held fixed for the whole measurement pass.
 Switch: `TRET_EVAL_JURY=on` (the HTTP routes are a 404 while off; the CLI preview is not gated).
+
+**Workspace allowlist.** `TRET_EVAL_WORKSPACES` is a comma-separated list of full workspace UUIDs. Empty
+(the default) means every workspace. When it is set, every evaluation HTTP surface (`/api/eval/*`:
+tournaments, anchor sets, jury, credibility, divergence; the report extraction and review routes; the
+peer taxonomy routes) is a 404 for a workspace outside the list, the same 404 as a feature that is off
+(`config.eval_workspace_allowed`, applied by the `require_eval_workspace` router dependency, after the
+feature check). The CLI is not restricted.
 
 **Why this is not a pin.** A model is never named: the policy (objective, `allowed`, cost ceiling,
 `open_weights`) constrains, a family is a label (`openai`, `google`, `meta`, ...; `router_llm/families.py`),

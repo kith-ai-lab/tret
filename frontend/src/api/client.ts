@@ -4922,6 +4922,108 @@ export interface StartBatchEvaluationBody {
   target_ids?: string[]
 }
 
+// ── Evaluation: Triad drafts (tret-cloud extension) ─────────────────────
+// Routes live under /api/triad, are not in the core OpenAPI, and 404 while the
+// Triad runtime is off (or the workspace is not on TRET_EVAL_WORKSPACES).
+export type TriadDraftStatus = 'queued' | 'normalising' | 'normalised' | 'extracting' | 'ready' | 'failed' | 'quarantined'
+export type TriadRegime = 'csrd' | 'uk' | 'us' | 'other'
+
+export interface TriadDraft {
+  id: string
+  filename: string
+  created_at: string
+  status: TriadDraftStatus
+  error?: string | null
+  report_id?: string | null
+  modules_found: string[]
+  nace_division?: string | null
+  regime: TriadRegime
+  // Who the draft is about: its text is masked with these when judged blind.
+  company: string | null
+  aliases: string[]
+  domains: string[]
+}
+
+export interface TriadEstimateModule {
+  module: string
+  tournament_id: string
+  pool_key: string
+  n_pool: number
+  est_triads: number
+  est_cost_usd: number
+}
+
+export interface TriadEstimate {
+  modules: TriadEstimateModule[]
+  engine2_est_cost_usd: number
+  total_est_cost_usd: number
+  missing: { module: string; reason: string }[]
+}
+
+export interface TriadPeer {
+  company: string
+  rating: number
+  band: number
+}
+
+export interface TriadJudgment {
+  peers: TriadPeer[]
+  order: ('draft' | 'peer1' | 'peer2')[] | null
+  confidence: string
+  status: string
+  cost_usd: number
+}
+
+export interface TriadModuleResult {
+  module: string
+  tournament_id: string
+  pool_key: string
+  n_pool: number
+  band_kind: 'decile' | 'quintile'
+  start_rating: number
+  rating: number
+  se: number
+  lo90: number
+  hi90: number
+  start_band: number
+  band: number
+  floor_band: number
+  ceiling_band: number
+  triads_done: number
+  triads_planned: number
+  triads: TriadJudgment[]
+}
+
+export interface TriadEngine2 {
+  status: string
+  credibility_score?: number | null
+  summary?: string | null
+  pushbacks?: { pushback: string; evidence: string }[]
+  story_breaks?: string[]
+}
+
+export type TriadRunStatus = 'running' | 'completed' | 'paused' | 'failed' | 'cancelled'
+
+export interface TriadRun {
+  id: string
+  draft_id: string
+  status: TriadRunStatus
+  budget_usd: number
+  spent_usd: number
+  created_at: string
+  finished_at?: string | null
+  modules: TriadModuleResult[]
+  engine2?: TriadEngine2 | null
+  error?: string | null
+}
+
+export interface TriadRunIn {
+  draft_id: string
+  budget_usd: number
+  triads_per_module?: number
+  engine2?: boolean
+}
+
 // ── API functions ────────────────────────────────────────────────────────
 
 export const api = {
@@ -5605,6 +5707,47 @@ export const api = {
     }
     throw new ApiError(res.status, message, detail)
   },
+
+  // Evaluation: Triad drafts. 404 while the Triad runtime is off.
+  triadDrafts: () => request<{ drafts: TriadDraft[] }>('/triad/drafts'),
+  triadDraft: (id: string) => request<TriadDraft>(`/triad/drafts/${id}`),
+  triadUploadDraft: (
+    file: File,
+    opts: { company: string; aliases?: string; domains?: string; regime?: TriadRegime; nace_division?: string },
+  ) => {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('company', opts.company)
+    if (opts.aliases) form.append('aliases', opts.aliases)
+    if (opts.domains) form.append('domains', opts.domains)
+    if (opts.regime) form.append('regime', opts.regime)
+    if (opts.nace_division) form.append('nace_division', opts.nace_division)
+    return request<TriadDraft>('/triad/drafts', { method: 'POST', form })
+  },
+  // The delete answers 204 with no body, which `request` cannot parse, so it reads the status itself.
+  triadDeleteDraft: async (id: string): Promise<void> => {
+    const res = await fetch(`/api/triad/drafts/${id}`, { method: 'DELETE', credentials: 'include' })
+    if (res.ok) return
+    let message = `${res.status} ${res.statusText}`
+    let detail: unknown
+    try {
+      const data: unknown = await res.json()
+      if (data && typeof data === 'object' && 'detail' in data) {
+        detail = (data as { detail: unknown }).detail
+        message = typeof detail === 'string' ? detail : JSON.stringify(detail)
+      }
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(res.status, message, detail)
+  },
+  triadEstimate: (id: string) => request<TriadEstimate>(`/triad/drafts/${id}/estimate`),
+  triadStartRun: (body: TriadRunIn) => request<TriadRun>('/triad/runs', { method: 'POST', body }),
+  triadRuns: (draftId: string) => request<{ runs: TriadRun[] }>(`/triad/runs?draft_id=${encodeURIComponent(draftId)}`),
+  triadRun: (id: string) => request<TriadRun>(`/triad/runs/${id}`),
+  triadCancelRun: (id: string) => request<TriadRun>(`/triad/runs/${id}/cancel`, { method: 'POST' }),
+  triadResumeRun: (id: string, body: { budget_usd?: number } = {}) =>
+    request<TriadRun>(`/triad/runs/${id}/resume`, { method: 'POST', body }),
 }
 
 // ── workspace spend budgets (Settings → Spend budget) ───────────────────────
