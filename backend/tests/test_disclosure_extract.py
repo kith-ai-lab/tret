@@ -330,8 +330,12 @@ def test_migration_chain_and_markers():
     from tret.db.migrate import REVISION_MARKERS, alembic_config
 
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == ["c5e8a2d7b941"]  # egress_calls query fingerprint
-    assert script.get_revision("c5e8a2d7b941").down_revision == "b3f8c2a6d914"
+    assert script.get_heads() == ["f6b2d8e4a917"]  # merge of the audit fix and the evaluation chain
+    assert set(script.get_revision("f6b2d8e4a917").down_revision) == {"c5e8a2d7b941", "e3a9c5d1b784"}
+    assert script.get_revision("c5e8a2d7b941").down_revision == "b3f8c2a6d914"  # egress_calls query fingerprint
+    assert script.get_revision("e3a9c5d1b784").down_revision == "d7b3f1a9c542"  # divergence sets (PR 9)
+    assert script.get_revision("d7b3f1a9c542").down_revision == "c5d1a8f3e726"  # credibility (PR 8)
+    assert script.get_revision("c5d1a8f3e726").down_revision == "b3f8c2a6d914"  # diagnostics and anchor sets (PR 7)
     assert script.get_revision("b3f8c2a6d914").down_revision == "a9d4e7c1f352"
     assert script.get_revision("a9d4e7c1f352").down_revision == "e7a4c9d2b861"
     assert script.get_revision("e7a4c9d2b861").down_revision == "d8f3a1c5b7e2"

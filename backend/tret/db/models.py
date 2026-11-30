@@ -741,6 +741,13 @@ class EvalTournament(Base):
     seed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     estimates: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     summary: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    # Day-1 diagnostics (`tret/evaluation/diagnostics.py`): the gates as of the last finished round,
+    # the per-round history and the anchor set this pass used. `dropped_families` are juror
+    # families taken off the jury for the rest of the pass (flip rate); `acknowledged_gates` maps
+    # a gate key to {by, at, note}: an acknowledged gate does not pause this tournament again.
+    diagnostics: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    dropped_families: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    acknowledged_gates: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     lease_owner: Mapped[str | None] = mapped_column(Text)
     lease_until: Mapped[datetime | None] = mapped_column()
     created_by: Mapped[str | None] = mapped_column(Text)
@@ -750,10 +757,74 @@ class EvalTournament(Base):
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow, nullable=False)
 
 
+class EvalAnchorSet(Base):
+    """Fixed anchor pairs for the judge-drift gate (`tret/evaluation/anchors.py`): pairs judged
+    once by a frozen jury (the baseline) and re-judged at the start of every later tournament of the
+    same module. A pair names its two texts by blob key + sha256 (never by pool member: snapshots
+    differ between passes) and copies the masking names. `status`: baseline_pending (judging not
+    finished: budget or juror trouble; `resume` continues) | ready | failed (too few usable pairs). The baseline is booked to this
+    row's own spend, never to a tournament. `lease_*` is the baseline runner's lease."""
+
+    __tablename__ = "eval_anchor_sets"
+    __table_args__ = (Index("ix_eval_anchor_sets_ws_module", "workspace_id", "module", "module_set"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    module: Mapped[str] = mapped_column(Text, nullable=False)
+    module_set: Mapped[str] = mapped_column(Text, nullable=False)
+    source_tournament_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("eval_tournaments.id", ondelete="SET NULL")
+    )
+    module_def: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    judge_prompt_version: Mapped[str | None] = mapped_column(Text)
+    freeze_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("routing_freezes.id", ondelete="SET NULL"))
+    pairs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="baseline_pending")
+    pause_reason: Mapped[str | None] = mapped_column(Text)
+    budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    spent_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    lease_until: Mapped[datetime | None] = mapped_column()
+    created_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = created_at_col()
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class EvalAnchorRun(Base):
+    """The ledger of an anchor set's baseline runs, one row per run id: written before the call (so a crash
+    leaves a trace), settled once after it with the cost and the verdict. The set's `spent_usd` and the
+    votes of its pairs are derived from the settled rows, so a crash or a takeover can neither double- nor
+    under-book a call (`tret/evaluation/anchors.py`)."""
+
+    __tablename__ = "eval_anchor_runs"
+    __table_args__ = (
+        Index("ix_eval_anchor_runs_set", "anchor_set_id"),
+        # one vote per juror per pair: a second settled verdict for the same (set, pair, juror) is refused
+        Index("uq_eval_anchor_runs_vote", "anchor_set_id", "pair_index", "juror_index", unique=True,
+              postgresql_where=text("verdict IS NOT NULL"), sqlite_where=text("verdict IS NOT NULL")),
+    )
+
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    anchor_set_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("eval_anchor_sets.id", ondelete="CASCADE"), nullable=False)
+    pair_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    juror_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    family: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
+    verdict: Mapped[str | None] = mapped_column(Text)
+    strength: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    booked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = created_at_col()
+
+
 class EvalMatch(Base):
     """One juror judgement of two pool members. `a` and `b` are the canonical sides;
     `shown_a_first` is the order the juror saw them in. `kind`: primary | swap (same juror, the
-    other order, for the flip rate) | double (another family judges the same pair). Its `Run`
+    other order, for the flip rate) | double (another family judges the same pair) | anchor (a pair of
+    the anchor set, round 0, for the judge-drift gate; never rated or paired). Its `Run`
     carries the juror marker, so it never becomes router evidence. `status`: pending | running (claimed by
     one runner, `claimed_by`) | done | failed; a failed match does not count. `mask_count_a/b` = how many
     identity strings were masked in each text, for auditing the masking."""
@@ -761,6 +832,7 @@ class EvalMatch(Base):
     __tablename__ = "eval_matches"
     __table_args__ = (
         UniqueConstraint("tournament_id", "round", "a_member_id", "b_member_id", "kind", "juror_index"),
+        UniqueConstraint("tournament_id", "anchor_set_id", "anchor_index", "juror_index"),
         Index("ix_eval_matches_tournament_status", "tournament_id", "status"),
         Index("ix_eval_matches_a_member", "a_member_id"),
         Index("ix_eval_matches_b_member", "b_member_id"),
@@ -772,12 +844,15 @@ class EvalMatch(Base):
     )
     pool_key: Mapped[str] = mapped_column(Text, nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
-    a_member_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("peer_pool_members.id", ondelete="CASCADE"), nullable=False
+    # NULL for an `anchor` match: its texts are the anchor pair's (anchor_set_id, anchor_index)
+    a_member_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("peer_pool_members.id", ondelete="CASCADE"), nullable=True
     )
-    b_member_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("peer_pool_members.id", ondelete="CASCADE"), nullable=False
+    b_member_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("peer_pool_members.id", ondelete="CASCADE"), nullable=True
     )
+    anchor_set_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("eval_anchor_sets.id", ondelete="SET NULL"))
+    anchor_index: Mapped[int | None] = mapped_column(Integer)
     shown_a_first: Mapped[bool] = mapped_column(Boolean, nullable=False)
     juror_index: Mapped[int] = mapped_column(Integer, nullable=False)
     juror_family: Mapped[str | None] = mapped_column(Text)
@@ -848,6 +923,168 @@ class ModuleRating(Base):
     band: Mapped[int | None] = mapped_column(Integer)
     word_count: Mapped[int | None] = mapped_column(Integer)
     claim_density: Mapped[float | None] = mapped_column()
+
+
+class CredibilityPass(Base):
+    """One Engine 2 pass: the sealed whole-report Credibility call over a set of reports
+    (`tret/evaluation/credibility.py`). Each of 1-4 `arms` (`{key, label, weight, model_policy}`) freezes
+    its own model once at start (`routing_freezes`, purpose `sealed_call`), recorded in the arm with the
+    router's reason; reports are assigned to arms at creation. `status`: draft | running | paused |
+    completed | cancelled | failed. `acknowledged_gates` is a list of `{gate, by, at, note}`. The runner's
+    lease (`lease_owner`, `lease_until`; the heartbeat extends it) and `spent_usd` work as on
+    `eval_tournaments`. Engine 1 never reads this table."""
+
+    __tablename__ = "credibility_passes"
+    __table_args__ = (Index("ix_credibility_passes_ws_created", "workspace_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"))
+    name: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="draft")
+    arms: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    selection: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    estimates: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    spent_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    diagnostics: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    acknowledged_gates: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    pause_reason: Mapped[str | None] = mapped_column(Text)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    lease_until: Mapped[datetime | None] = mapped_column()
+    created_by: Mapped[str | None] = mapped_column(Text)
+    started_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = created_at_col()
+    started_at: Mapped[datetime | None] = mapped_column()
+    finished_at: Mapped[datetime | None] = mapped_column()
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class CredibilityReview(Base):
+    """One report's sealed Credibility review in a pass. `status`: pending | running (claimed by one
+    runner) | done | failed | skipped (`error` says why). Audit: `report_sha256` is the hash
+    of the Markdown read, `prompt_sha256` the hash of the exact prompt (system + user), so the payload
+    can be rebuilt and compared later. `input_mode`: whole | digest."""
+
+    __tablename__ = "credibility_reviews"
+    __table_args__ = (
+        UniqueConstraint("pass_id", "disclosure_report_id"),
+        Index("ix_credibility_reviews_pass_status", "pass_id", "status"),
+        Index("ix_credibility_reviews_report", "disclosure_report_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    pass_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("credibility_passes.id", ondelete="CASCADE"), nullable=False
+    )
+    disclosure_report_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("disclosure_reports.id", ondelete="CASCADE"), nullable=False
+    )
+    arm_key: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    credibility_score: Mapped[int | None] = mapped_column(Integer)
+    pushbacks: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    story_breaks: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    summary: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
+    freeze_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("routing_freezes.id", ondelete="SET NULL"))
+    input_mode: Mapped[str | None] = mapped_column(Text)
+    # the prompt budget this review was built with when it is not its arm's (a retry after a context overflow)
+    input_budget: Mapped[int | None] = mapped_column(Integer)
+    report_sha256: Mapped[str | None] = mapped_column(Text)
+    prompt_sha256: Mapped[str | None] = mapped_column(Text)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    claimed_by: Mapped[str | None] = mapped_column(Text)
+    claimed_at: Mapped[datetime | None] = mapped_column()
+    completed_at: Mapped[datetime | None] = mapped_column()
+    created_at: Mapped[datetime] = created_at_col()
+
+
+class CredibilityReviewRun(Base):
+    """The ledger of runs whose cost has been booked to a Credibility pass, one row per run id (the
+    primary key): a run's spend is added to `credibility_passes.spent_usd` exactly once however many
+    runners, settlements or recoveries see it, and whether the call succeeded, failed or was cancelled."""
+
+    __tablename__ = "credibility_review_runs"
+    __table_args__ = (Index("ix_credibility_review_runs_pass", "pass_id"),)
+
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    pass_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("credibility_passes.id", ondelete="CASCADE"), nullable=False
+    )
+    review_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("credibility_reviews.id", ondelete="SET NULL"))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False, default=0)
+    booked_at: Mapped[datetime] = created_at_col()
+
+
+class DivergenceSet(Base):
+    """One Divergence set (`tret/evaluation/divergence.py`, PR 9): the join of ONE completed Engine 2 pass
+    (whole-report Credibility Scores) with 1-4 completed Engine 1 tournaments (module ratings), frozen in
+    `computed` (rows, stats, reading list, inputs) because both inputs are completed and immutable and the
+    spot-check sample has to stay stable. `status`: open | reviewed. `acknowledged_gates` is a list of
+    `{gate, by, at, note}`. The only code that reads both engines' result tables."""
+
+    __tablename__ = "divergence_sets"
+    __table_args__ = (Index("ix_divergence_sets_ws_created", "workspace_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    credibility_pass_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("credibility_passes.id", ondelete="CASCADE"), nullable=False
+    )
+    tournament_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    modules: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    arm_key: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="open")
+    computed: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    acknowledged_gates: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = created_at_col()
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewed_at: Mapped[datetime | None] = mapped_column()
+
+
+class SpotCheck(Base):
+    """One human spot check of a Divergence set: a blind `triad` (rank three module extracts) or a
+    `critique` (judge a whole-report review). Shaped like an approval (`decision`/`decided_by`/`note`,
+    `purpose` spot_check) but its own table: an approval needs a finding and a run, and Engine 2 reviews
+    have neither. `item` holds the hidden truth and display data, `answer` the human's answer,
+    `agreement` the server-computed score (null when skipped). `status`: pending | done | skipped."""
+
+    __tablename__ = "spot_checks"
+    __table_args__ = (
+        UniqueConstraint("set_id", "kind", "position"),
+        Index("ix_spot_checks_set", "set_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    set_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("divergence_sets.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)  # triad | critique
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    purpose: Mapped[str] = mapped_column(Text, nullable=False, default="spot_check")
+    item: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    answer: Mapped[dict | None] = mapped_column(JSONB)
+    agreement: Mapped[float | None] = mapped_column()
+    note: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    decided_at: Mapped[datetime | None] = mapped_column()
 
 
 class ExtractionReview(Base):

@@ -3124,6 +3124,616 @@ export interface ReviewDetail extends MarketplacePackVersion {
   diff_against_previous_listed: MarketplaceDiff
 }
 
+// ── Evaluation (Engine 1 tournaments, staff) ─────────────────────────────
+
+export type EvalTournamentStatus = 'draft' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
+export type EvalGateState = 'ok' | 'warn' | 'tripped' | 'insufficient_data' | 'not_applicable'
+
+export interface EvalGateSummary {
+  key: string
+  state: EvalGateState
+}
+
+export interface EvalPoolPlan {
+  key: string
+  level?: string | null
+  n: number
+  rounds?: number
+  primary_matches?: number
+}
+
+export interface EvalTournament {
+  id: string
+  module: string
+  module_set: string | null
+  status: EvalTournamentStatus | string
+  pause_reason: string | null
+  rounds: number
+  current_round: number
+  budget_usd: number | null
+  spent_usd: number
+  stalled?: boolean
+  created_at: string | null
+  started_at?: string | null
+  gates?: EvalGateSummary[]
+  dropped_families?: string[]
+  /** Gates that must be ticked to resume (exactly these, no more). */
+  required_acknowledgements?: string[]
+}
+
+export interface EvalJurySeat {
+  family?: string
+  model?: string
+  [key: string]: unknown
+}
+
+export interface EvalTournamentDetail extends EvalTournament {
+  pools: EvalPoolPlan[]
+  estimates: {
+    n?: number
+    rounds?: number
+    matches?: { primary?: number; swap?: number; double?: number; total?: number }
+    cost_usd?: { low: number; high: number; expected?: number } | null
+    jury?: { picks?: EvalJurySeat[]; [key: string]: unknown } | null
+    gate_coverage?: Record<string, unknown>
+    anchor_set?: { id: string; pairs: number; matches: number } | null
+    [key: string]: unknown
+  } | null
+  summary: Record<string, unknown> | null
+  gates?: EvalGateSummary[]
+  dropped_families?: string[]
+  acknowledged_gates?: Record<string, { by: string | null; at: string | null; note: string | null }>
+  /** The frozen jury, after start. */
+  jury?: Array<{ index: number; family: string | null; model: string; dropped: boolean }>
+}
+
+export interface EvalRatingRow {
+  member_id: string
+  company?: string | null
+  label?: string | null
+  rating: number | null
+  se?: number | null
+  lo90?: number | null
+  hi90?: number | null
+  matches?: number | null
+  wins?: number | null
+  band_kind?: string | null
+  band?: number | string | null
+  word_count?: number | null
+  claim_density?: number | null
+}
+
+export interface EvalRatingPool {
+  key: string
+  level?: string | null
+  n?: number
+  band_kind?: string | null
+  ratings: EvalRatingRow[]
+}
+
+export interface EvalRatings {
+  tournament_id: string
+  status: string
+  partial?: boolean
+  pools: EvalRatingPool[]
+}
+
+export interface EvalMatch {
+  id: string
+  pool_key: string
+  round: number
+  kind: 'primary' | 'swap' | 'double' | 'anchor' | string
+  a: string | null
+  b: string | null
+  juror_family: string | null
+  juror_model: string | null
+  verdict: string | null
+  strength: number | string | null
+  rationale: string | null
+  status: string
+  error?: string | null
+  cost_usd: number
+}
+
+export interface EvalMatchPage {
+  total: number
+  limit: number
+  offset: number
+  matches: EvalMatch[]
+}
+
+export interface EvalGateThresholds {
+  length_r_warn?: number
+  length_r_pause?: number
+  flip_drop?: number
+  kappa_pause?: number
+  anchor_changes_pause?: number
+  min_swaps?: number
+  min_doubles?: number
+  min_rated?: number
+  min_swaps_pooled?: number
+  agreement_floor?: number
+}
+
+export interface EvalGate {
+  key: string
+  state: EvalGateState
+  value: number | null
+  n: number
+  detail: string
+  acknowledged_by: string | null
+  acknowledged_at: string | null
+}
+
+export interface EvalLengthCorr {
+  n: number
+  pearson: number | null
+  spearman: number | null
+  pearson_density: number | null
+  spearman_density: number | null
+}
+
+export interface EvalDiagnostics {
+  tournament_id: string
+  status: string
+  computed_at: string | null
+  thresholds: EvalGateThresholds
+  notes?: string[]
+  gates: EvalGate[]
+  length_bias: { overall: EvalLengthCorr | null; pools: Array<EvalLengthCorr & { pool_key: string }> } | null
+  flip_rates: Array<{ family: string; swaps: number; flips: number; rate: number | null; dropped: boolean }>
+  agreement: Array<{ family_a: string; family_b: string; n: number; kappa: number | null; raw_agreement: number | null }>
+  anchors: null | {
+    anchor_set_id: string
+    n: number
+    judged: number
+    changed: number
+    items: Array<{ index: number; baseline: string | null; current: string | null; changed: boolean }>
+  }
+  history: Array<{
+    round: number
+    length_spearman: number | null
+    max_flip: number | null
+    min_kappa: number | null
+    rated: number | null
+  }>
+}
+
+export interface EvalAnchorSet {
+  id: string
+  [key: string]: unknown
+}
+
+
+// ── Evaluation (Engine 2 credibility passes, staff) ──────────────────────
+// Everything under /eval/credibility 404s while TRET_EVAL_CREDIBILITY is off.
+
+export type CredStatus = 'draft' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
+export type CredReviewStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
+
+export interface CredModelPolicy {
+  objective?: string
+  allowed?: string[]
+  open_weights?: 'prefer' | 'require' | 'any'
+  max_cost_tier?: string | number
+  [key: string]: unknown
+}
+
+export interface CredArmIn {
+  key: string
+  label?: string
+  weight: number
+  model_policy: CredModelPolicy | null
+}
+
+export interface CredSelectionIn {
+  disclosure_report_ids?: string[]
+  batch_id?: string
+  limit?: number
+  sample_seed?: number
+  arms: CredArmIn[]
+  budget_usd?: number
+}
+
+export interface CredPick {
+  model: string
+  family?: string | null
+  rank?: number
+  why?: string | null
+  context_window?: number
+  price?: unknown
+}
+
+export interface CredPreviewArm {
+  key: string
+  label: string
+  weight: number
+  model_policy: CredModelPolicy | null
+  expected_reports: number
+  pick: CredPick | null
+  error?: string
+  whole_reports?: number
+  digest_reports?: number
+  est_input_tokens?: number
+  est_output_tokens?: number
+  cost_usd_all_reports?: number
+  cost_usd_per_report?: number
+  expected_cost_usd?: number
+}
+
+export interface CredEstimates {
+  reports: number
+  skipped: number
+  skipped_reasons: Record<string, number>
+  skipped_examples?: Array<{ disclosure_report_id: string; label?: string | null; reason: string }>
+  input: { whole: number; digest: number }
+  arms: CredPreviewArm[]
+  cost_usd: { low: number; high: number; expected: number } | null
+  budget_usd: number | null
+  within_budget: boolean | null
+  unroutable_arms: string[]
+  method?: string
+}
+
+export interface CredArm {
+  key: string
+  label?: string | null
+  weight: number
+  model_policy?: CredModelPolicy | null
+  model?: string | null
+  family?: string | null
+  why?: string | null
+  frozen: boolean
+  max_output_tokens?: number
+  [key: string]: unknown
+}
+
+export interface CredGate {
+  key: string
+  state: EvalGateState
+  value: number | null
+  n: number
+  detail?: string | null
+  threshold?: Record<string, number>
+  acknowledged_by?: string | null
+  acknowledged_note?: string | null
+}
+
+export interface CredArmStat {
+  key: string
+  label?: string | null
+  weight?: number | null
+  model?: string | null
+  assigned: number
+  n_done: number
+  n_failed: number
+  n_pending: number
+  mean: number | null
+  median: number | null
+  histogram: number[]
+  cost_usd: number
+  n_digest?: number
+  digest_share?: number | null
+}
+
+export interface CredCounts {
+  pending: number
+  running: number
+  done: number
+  failed: number
+  skipped: number
+  total: number
+}
+
+export interface CredPass {
+  id: string
+  name: string
+  status: CredStatus | string
+  pause_reason: string | null
+  prompt_version?: string
+  budget_usd: number | null
+  spent_usd: number
+  arms: CredArm[]
+  counts: CredCounts
+  selection?: Record<string, unknown> | null
+  estimates?: CredEstimates | null
+  gates: CredGate[]
+  arm_stats: CredArmStat[]
+  required_acknowledgements: string[]
+  acknowledged_gates: Array<{ gate?: string; by?: string; note?: string }>
+  stalled?: boolean
+  created_by?: string | null
+  created_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface CredReview {
+  id: string
+  pass_id: string
+  disclosure_report_id: string
+  company: string | null
+  arm_key: string
+  status: CredReviewStatus | string
+  credibility_score: number | null
+  model: string | null
+  input_mode: string | null
+  input_tokens?: number | null
+  output_tokens?: number | null
+  cost_usd: number
+  attempts?: number
+  error: string | null
+  completed_at?: string | null
+  pushbacks?: Array<{ pushback: string; evidence: string }>
+  story_breaks?: string[]
+  summary?: string | null
+  report_sha256?: string | null
+  prompt_sha256?: string | null
+}
+
+export interface CredReviewPage {
+  total: number
+  limit: number
+  offset: number
+  reviews: CredReview[]
+}
+
+export interface CredVerify {
+  ok: boolean
+  reason: string | null
+  input_mode?: string | null
+  rebuilt_input_mode?: string | null
+  report_sha256: { stored: string | null; rebuilt: string | null; match: boolean }
+  prompt_sha256: { stored: string | null; rebuilt: string | null; match: boolean }
+}
+
+export interface CredReviewFilters {
+  arm?: string
+  status?: string
+  min_score?: number
+  max_score?: number
+  limit?: number
+  offset?: number
+}
+
+// ── Evaluation: divergence (Engine 1 parts vs Engine 2 whole) + spot checks ─
+// Routes live under /api/eval/divergence and 404 while TRET_EVAL_DIVERGENCE is off.
+
+export type DivQuadrant = 'both_strong' | 'parts_over_whole' | 'whole_over_parts' | 'both_weak'
+
+export interface DivGate {
+  key: string
+  state: EvalGateState
+  value: number | null
+  n: number
+  detail?: string | null
+  triad_agreement?: number | null
+  critique_agreement?: number | null
+  n_triads?: number
+  n_critiques?: number
+  n_skipped?: number
+}
+
+export interface DivArmStat {
+  n: number
+  pearson: number | null
+  spearman: number | null
+}
+
+export interface DivStats {
+  n_joined: number
+  n_complete: number
+  n_whole_only: number
+  n_parts_only: number
+  pearson: number | null
+  spearman: number | null
+  n_partial?: number
+  n_other_arm?: number
+  quadrants?: Record<string, number>
+  mixed_arms?: boolean
+  /** Per-arm stats; non-empty only when the set covers several arms. */
+  by_arm?: Array<DivArmStat & { arm_key: string; label?: string | null }>
+  spot_check_shortfall?: unknown
+  /** Set id whose spot checks cover this set's pass; this set then has none of its own. */
+  spot_checks_from_set?: string | null
+  [key: string]: unknown
+}
+
+export interface DivModuleBand {
+  band: number
+  band_kind: 'decile' | 'quintile' | string
+  decile_eq: number
+  rating: number
+  lo90: number | null
+  hi90: number | null
+  pool_key: string | null
+  member_id: string
+}
+
+export interface DivRow {
+  disclosure_report_id: string
+  document_id: string | null
+  company: string | null
+  pool_keys: Record<string, string>
+  modules: Record<string, DivModuleBand>
+  decile_eq?: number | null
+  parts: number
+  whole: number
+  arm_key: string | null
+  review_id: string
+  complete: boolean
+  parts_pct: number | null
+  whole_pct: number | null
+  delta: number | null
+  raw_delta: number
+  quadrant: DivQuadrant | null
+}
+
+export interface DivReadingRow extends DivRow {
+  review: {
+    summary: string | null
+    pushbacks: Array<{ pushback: string; evidence: string }>
+    story_breaks: string[]
+    credibility_score: number
+    model: string | null
+  } | null
+}
+
+export interface DivScatterPoint {
+  id: string
+  parts: number
+  whole: number
+  quadrant: DivQuadrant | string | null
+  delta: number | null
+}
+
+export interface DivSetList {
+  id: string
+  name: string
+  status: 'open' | 'reviewed' | string
+  project_id: string
+  credibility_pass_id: string
+  pass_name: string | null
+  modules: string[]
+  arm_key: string | null
+  created_at: string | null
+  reviewed_at: string | null
+  n_complete: number
+  pearson: number | null
+  quadrant_counts: Record<string, number>
+  gates: DivGate[]
+  /** `locked` is true once no check is pending; until then no reveal, rows, reading list or scatter is served. */
+  spot_checks: { total: number; answered: number; locked: boolean }
+  stale?: boolean
+}
+
+export interface DivInputsUsed {
+  pass_id?: string
+  pass_name?: string | null
+  arms?: Array<{ key: string; label?: string | null }>
+  arm_key?: string | null
+  tournaments?: Array<{ id: string; module: string; snapshot_id?: string | null; completed_at?: string | null; fingerprint?: string }>
+  [key: string]: unknown
+}
+
+export interface DivSet extends DivSetList {
+  stats: DivStats
+  inputs: DivInputsUsed
+  acknowledged_gates: Array<{ gate: string; by?: string | null; at?: string | null; note?: string | null }>
+  reviewed_by: string | null
+  /** Empty until the spot checks are locked. */
+  scatter: DivScatterPoint[]
+  stale: boolean
+  stale_pass: boolean
+  stale_tournaments: string[]
+  tournament_ids: string[]
+  created_by: string | null
+}
+
+export interface DivRowPage {
+  total: number
+  rows: DivRow[]
+}
+
+export interface DivRowFilters {
+  quadrant?: string
+  complete?: boolean
+  limit?: number
+  offset?: number
+}
+
+export interface DivRevealedMember {
+  company: string | null
+  band: number
+  band_kind: string
+  rating: number
+}
+
+export interface DivSpotCheckBase {
+  id: string
+  position: number
+  status: 'pending' | 'done' | 'skipped' | string
+  answer?: Record<string, unknown> | null
+  note?: string | null
+  agreement?: number | null
+  decided_by: string | null
+  decided_at?: string | null
+}
+
+export interface DivTriadCheck extends DivSpotCheckBase {
+  kind: 'triad'
+  module: string
+  texts: Array<{ letter: string; text: string | null; error?: string }>
+  /** Null until the whole set is locked (every check answered or skipped). `letters` (letter -> member) or `members` (array with `letter`) are both accepted. */
+  revealed?: null | {
+    expected_order: string[]
+    letters?: Record<string, DivRevealedMember>
+    members?: Array<DivRevealedMember & { letter: string }>
+    agreement?: number | null
+  }
+}
+
+export interface DivCritiqueCheck extends DivSpotCheckBase {
+  kind: 'critique'
+  company: string | null
+  disclosure_report_id: string
+  document_id: string | null
+  review: null | {
+    credibility_score: number
+    summary: string | null
+    pushbacks: Array<{ pushback: string; evidence: string }>
+    story_breaks: string[]
+    model: string | null
+    input_mode: string | null
+  }
+  revealed?: {
+    parts: number
+    quadrant: DivQuadrant | string | null
+    modules: Record<string, DivModuleBand>
+    from_reading_list?: boolean
+  } | null
+}
+
+export type DivSpotCheck = DivTriadCheck | DivCritiqueCheck
+
+export type DivAnswer =
+  | { order: string[] }
+  | { verdict: 'agree' | 'partly' | 'disagree'; pushbacks_sharp?: boolean[] }
+  | { skip: true }
+
+export interface DivInputs {
+  passes: Array<{
+    id: string
+    name: string
+    status: string
+    project_id: string
+    arms: Array<{ key: string; label?: string | null }>
+    n_done: number
+  }>
+  tournaments: Array<{
+    id: string
+    name: string
+    module: string
+    status: string
+    project_id: string
+    completed_at: string | null
+    n_rated: number
+  }>
+}
+
+export interface DivSelectionIn {
+  pass_id: string
+  tournament_ids: string[]
+  arm_key?: string | null
+}
+
+export interface DivPreview {
+  stats: DivStats
+  gate: DivGate
+  n_reading_list: number
+  warnings: string[]
+}
+
 // ── Fetch wrapper ────────────────────────────────────────────────────────
 
 export class ApiError extends Error {
@@ -4904,6 +5514,97 @@ export const api = {
     request<EmissionsSettingsResponse>('/workspace/settings/emissions', { method: 'DELETE' }),
   emissionsWhatif: (body: EmissionsWhatifBody) =>
     request<EmissionsWhatifResult>('/analytics/emissions/whatif', { method: 'POST', body }),
+
+  // Evaluation (Engine 1 tournaments). The whole /eval/tournaments surface 404s
+  // while the feature setting is off; the page and nav item are gated on that.
+  evalTournaments: () => request<{ tournaments: EvalTournament[] }>('/eval/tournaments'),
+  evalTournament: (id: string) => request<EvalTournamentDetail>(`/eval/tournaments/${id}`),
+  evalRatings: (id: string) => request<EvalRatings>(`/eval/tournaments/${id}/ratings`),
+  evalMatches: (id: string, params: { status?: string; limit?: number; offset?: number } = {}) => {
+    const q = new URLSearchParams()
+    if (params.status) q.set('status', params.status)
+    q.set('limit', String(params.limit ?? 50))
+    q.set('offset', String(params.offset ?? 0))
+    return request<EvalMatchPage>(`/eval/tournaments/${id}/matches?${q.toString()}`)
+  },
+  evalDiagnostics: (id: string) => request<EvalDiagnostics>(`/eval/tournaments/${id}/diagnostics`),
+  evalStart: (id: string, budget_usd: number) =>
+    request<EvalTournamentDetail>(`/eval/tournaments/${id}/start`, { method: 'POST', body: { budget_usd } }),
+  evalCancel: (id: string) => request<EvalTournamentDetail>(`/eval/tournaments/${id}/cancel`, { method: 'POST' }),
+  evalResume: (id: string, body: { budget_usd?: number; acknowledge_gates?: string[]; note?: string }) =>
+    request<EvalTournamentDetail>(`/eval/tournaments/${id}/resume`, { method: 'POST', body }),
+  evalRefit: (id: string) => request<EvalTournamentDetail>(`/eval/tournaments/${id}/refit`, { method: 'POST' }),
+  evalAnchorSets: () => request<unknown>('/eval/anchor-sets'),
+  evalCreateAnchorSet: (id: string, budget_usd: number) =>
+    request<unknown>(`/eval/tournaments/${id}/anchor-set`, { method: 'POST', body: { budget_usd } }),
+
+  // Evaluation (Engine 2 credibility passes). 404 while TRET_EVAL_CREDIBILITY is off.
+  evalCredPasses: () => request<{ passes: CredPass[] }>('/eval/credibility'),
+  evalCredPass: (id: string) => request<CredPass>(`/eval/credibility/${id}`),
+  evalCredPreview: (body: CredSelectionIn) =>
+    request<CredEstimates>('/eval/credibility/preview', { method: 'POST', body }),
+  evalCredCreate: (body: CredSelectionIn & { name: string }) =>
+    request<CredPass>('/eval/credibility', { method: 'POST', body }),
+  evalCredStart: (id: string, budget_usd: number) =>
+    request<CredPass>(`/eval/credibility/${id}/start`, { method: 'POST', body: { budget_usd } }),
+  evalCredResume: (id: string, body: { budget_usd?: number; acknowledge_gates?: string[]; note?: string }) =>
+    request<CredPass>(`/eval/credibility/${id}/resume`, { method: 'POST', body }),
+  evalCredCancel: (id: string) => request<CredPass>(`/eval/credibility/${id}/cancel`, { method: 'POST' }),
+  evalCredDelete: (id: string) => request<{ deleted: string }>(`/eval/credibility/${id}`, { method: 'DELETE' }),
+  evalCredReviews: (id: string, f: CredReviewFilters = {}) => {
+    const q = new URLSearchParams()
+    if (f.arm) q.set('arm', f.arm)
+    if (f.status) q.set('status', f.status)
+    if (f.min_score != null) q.set('min_score', String(f.min_score))
+    if (f.max_score != null) q.set('max_score', String(f.max_score))
+    q.set('limit', String(f.limit ?? 50))
+    q.set('offset', String(f.offset ?? 0))
+    return request<CredReviewPage>(`/eval/credibility/${id}/reviews?${q.toString()}`)
+  },
+  evalCredReview: (rid: string) => request<CredReview>(`/eval/credibility/reviews/${rid}`),
+  evalCredVerify: (rid: string) => request<CredVerify>(`/eval/credibility/reviews/${rid}/verify`, { method: 'POST' }),
+
+  // Evaluation (divergence of Engine 1 parts vs Engine 2 whole, plus human spot checks).
+  // 404 while TRET_EVAL_DIVERGENCE is off.
+  evalDivInputs: () => request<DivInputs>('/eval/divergence/inputs'),
+  evalDivPreview: (body: DivSelectionIn) => request<DivPreview>('/eval/divergence/preview', { method: 'POST', body }),
+  evalDivCreate: (body: DivSelectionIn & { name: string }) =>
+    request<DivSet>('/eval/divergence', { method: 'POST', body }),
+  evalDivSets: () => request<DivSetList[]>('/eval/divergence'),
+  evalDivSet: (id: string) => request<DivSet>(`/eval/divergence/${id}`),
+  evalDivRows: (id: string, f: DivRowFilters = {}) => {
+    const q = new URLSearchParams()
+    if (f.quadrant) q.set('quadrant', f.quadrant)
+    if (f.complete != null) q.set('complete', String(f.complete))
+    q.set('limit', String(f.limit ?? 50))
+    q.set('offset', String(f.offset ?? 0))
+    return request<DivRowPage>(`/eval/divergence/${id}/rows?${q.toString()}`)
+  },
+  evalDivReadingList: (id: string) => request<DivReadingRow[]>(`/eval/divergence/${id}/reading-list`),
+  evalDivSpotChecks: (id: string) => request<DivSpotCheck[]>(`/eval/divergence/${id}/spot-checks`),
+  evalDivAnswer: (checkId: string, body: { answer: DivAnswer; note?: string }) =>
+    request<DivSpotCheck>(`/eval/divergence/spot-checks/${checkId}/answer`, { method: 'POST', body }),
+  evalDivAcknowledge: (id: string, body: { gate: string; note: string }) =>
+    request<DivSet>(`/eval/divergence/${id}/acknowledge`, { method: 'POST', body }),
+  evalDivReview: (id: string, body: { note?: string } = {}) =>
+    request<DivSet>(`/eval/divergence/${id}/review`, { method: 'POST', body }),
+  // The delete answers 204 with no body, which `request` cannot parse, so it reads the status itself.
+  evalDivDelete: async (id: string): Promise<void> => {
+    const res = await fetch(`/api/eval/divergence/${id}`, { method: 'DELETE', credentials: 'include' })
+    if (res.ok) return
+    let message = `${res.status} ${res.statusText}`
+    let detail: unknown
+    try {
+      const data: unknown = await res.json()
+      if (data && typeof data === 'object' && 'detail' in data) {
+        detail = (data as { detail: unknown }).detail
+        message = typeof detail === 'string' ? detail : JSON.stringify(detail)
+      }
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(res.status, message, detail)
+  },
 }
 
 // ── workspace spend budgets (Settings → Spend budget) ───────────────────────

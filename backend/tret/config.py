@@ -366,6 +366,45 @@ class Settings(BaseSettings):
     # network; the process is small, so keep it low).
     eval_tournament: Literal["off", "on"] = "off"
     eval_tournament_concurrency: int = Field(default=2, ge=1, le=4)
+    # Day-1 diagnostics of a tournament (evaluation/diagnostics.py); all live behind `eval_tournament`.
+    # A gate that trips pauses the pass (a bad judge stops before it spends the whole budget); the
+    # flip-rate gate drops the family instead. Minimums are the sample sizes below which a gate
+    # reports `insufficient_data`.
+    eval_gate_length_r_warn: float = Field(default=0.4, ge=0, le=1)  # |Spearman| rating vs word count: warn above
+    eval_gate_length_r_pause: float = Field(default=0.6, ge=0, le=1)  # ... pause above
+    eval_gate_flip_drop: float = Field(default=0.15, ge=0, le=1)  # a family whose swapped re-judgements flip more often is dropped
+    eval_gate_kappa_pause: float = Field(default=0.3, ge=-1, le=1)  # Cohen's kappa between families below this pauses
+    eval_gate_anchor_changes_pause: int = Field(default=3, ge=0)  # more anchor verdicts changed than this pauses
+    eval_gate_agreement_floor: float = Field(default=0.75, ge=0, le=1)  # kappa pauses only when raw agreement is also below this
+    eval_gate_min_swaps: int = Field(default=10, ge=1)  # swapped matches per family before its flip rate counts (drops the family)
+    eval_gate_min_swaps_pooled: int = Field(default=8, ge=1)  # swapped matches over the whole jury before the position-bias gate counts
+    eval_gate_min_doubles: int = Field(default=12, ge=1)  # double-judged matches (pooled) before kappa counts
+    eval_gate_min_rated: int = Field(default=30, ge=3)  # rated modules before the length correlation counts
+    eval_anchor_pairs: int = Field(default=20, ge=4, le=100)  # pairs in an anchor set
+    # Engine 2, the sealed Credibility call (evaluation/credibility.py). `eval_credibility` false (default): the
+    # /api/eval/credibility routes are a 404. `eval_credibility_concurrency` is how many whole-report calls
+    # run at once; the gates pause a pass: scores clumped in 6..8 (`clumping`, from `min_n` reviews), or too
+    # many failed reviews (`failure_rate`).
+    eval_credibility: bool = False
+    eval_credibility_concurrency: int = Field(default=2, ge=1, le=4)
+    eval_credibility_max_output_tokens: int = Field(default=2000, ge=500, le=16000)
+    eval_gate_clumping_pause: float = Field(default=0.70, ge=0, le=1)  # share of scores in 6..8 above which the pass pauses
+    eval_gate_clumping_warn: float = Field(default=0.60, ge=0, le=1)
+    eval_gate_clumping_min_n: int = Field(default=30, ge=1)  # done reviews before the clumping gate counts
+    eval_gate_failure_rate_pause: float = Field(default=0.25, ge=0, le=1)  # failed share of attempted reviews (from 10 attempts)
+    # PR 9, divergence and human spot checks (evaluation/divergence.py): plain code over the finished results of both
+    # engines plus human answers, no model call. `eval_divergence` false (default): the /api/eval/divergence routes
+    # are a 404. The parts-vs-whole r is judged from `min_n` complete reports and trips outside [r_low, r_high].
+    # A set samples `spot_check_triads` blind triads and `spot_check_critiques` critiques; agreement under
+    # `spot_check_agreement_min` means no client use.
+    eval_divergence: bool = False
+    eval_divergence_min_n: int = Field(default=20, ge=3)
+    eval_divergence_r_low: float = Field(default=0.2, ge=-1, le=1)
+    eval_divergence_r_high: float = Field(default=0.8, ge=-1, le=1)
+    eval_divergence_reading_list: int = Field(default=10, ge=1, le=200)
+    eval_spot_check_triads: int = Field(default=15, ge=0, le=200)
+    eval_spot_check_critiques: int = Field(default=10, ge=0, le=200)
+    eval_spot_check_agreement_min: float = Field(default=0.70, ge=0, le=1)
     # Path of a YAML module-set file (see tret/evaluation/modules.py). Empty (default):
     # the module set shipped in the package (modules-v0.1.yaml).
     disclosure_module_set: str = ""

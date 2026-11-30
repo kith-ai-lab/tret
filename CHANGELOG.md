@@ -62,6 +62,51 @@ for what to check on an existing install.
 
 ### Added
 
+- **Divergence and human spot checks (experimental, `TRET_EVAL_DIVERGENCE`, off by default), PR 9 of the
+  disclosure evaluation engine.** Joins one completed credibility pass (Engine 2, whole report) with 1 to 4
+  completed tournaments (Engine 1, modules) per report: the mean module decile against the Credibility Score,
+  a quadrant per report, the Pearson r with a `parts_vs_whole` gate (trips outside 0.2 to 0.8; the briefing
+  targets 0.4 to 0.6), and a reading list of the 10 biggest divergences. Each set samples 15 blind triads
+  (rank three masked module extracts) and 10 critiques of whole-report reviews for a human to answer;
+  agreement under 70% trips `spot_check_agreement` ("no client use"), and a tripped gate must be
+  acknowledged with a note before the set is marked reviewed. Plain code over existing results: no model
+  call, and the firewall lint keeps both engines from importing it. Spot checks are rows of their own
+  `spot_checks` table, not `approvals` (an Engine 2 review has no finding or run). Migration
+  `e3a9c5d1b784`; `/api/eval/divergence`; `tret eval divergence inputs|preview|create|show|reading-list|spot-checks`;
+  settings `TRET_EVAL_DIVERGENCE*` and `TRET_EVAL_SPOT_CHECK_*`. The Engine 1 diagnostics now point
+  `parts_vs_whole` and `score_clumping` to where they are computed. See
+  [docs/disclosure-evaluation.md](docs/disclosure-evaluation.md).
+
+- **Credibility, Engine 2 of the disclosure evaluation engine (experimental, `TRET_EVAL_CREDIBILITY`,
+  off by default; needs `TRET_EVAL_JURY`), PR 8.** One whole report goes to one model call with a fixed
+  schema and comes back as a 1 to 10 Credibility Score, the 3 sharpest pushbacks with their evidence, the
+  places the story breaks down and a summary. A five-layer firewall keeps peers, ratings, extracts and
+  company metadata out of the call (no tools or harness, one input builder, a sha256 payload audit with
+  `verify`, Engine 1 blind to it, no router-evidence leak), all linted and tested. A report too long for the
+  model's window is cut by code into a proportional structural digest. A pass has 1 to 4 weighted arms
+  (for example open weights required against any model); each arm constrains the router, never names a
+  model, and freezes its pick when the pass starts. Preview is free; start takes a USD budget and spend
+  stops at it. Gates `score_clumping` and `failure_rate` pause the pass and need an acknowledgement with a
+  note to resume. `tret eval credibility preview|create|start|status|reviews|show|verify|cancel|resume`,
+  `/api/eval/credibility`, and a Credibility tab on the Evaluation page. Settings
+  `TRET_EVAL_CREDIBILITY_*` and `TRET_EVAL_GATE_CLUMPING_*`, `TRET_EVAL_GATE_FAILURE_RATE_PAUSE`. See
+  [docs/disclosure-evaluation.md](docs/disclosure-evaluation.md).
+
+- **Engine 1 diagnostics and pause gates** (disclosure evaluation engine, PR 7), behind
+  `TRET_EVAL_TOURNAMENT`. Every tournament computes the day-1 gates after each round: rating vs word
+  count (Pearson and Spearman, per pool and overall, claim density alongside; warn above 0.4, pause
+  above 0.6), the position-flip rate per juror family (a family above 0.15 is dropped from the jury;
+  fewer than two left pauses as `jury_degraded`), Cohen's kappa between families on the double-judged
+  sample (below 0.3 pauses as `low_agreement`), a pooled position-bias gate (`position_bias`) and judge drift. `GET /api/eval/tournaments/{id}/diagnostics`
+  and `tret eval tournament diagnostics ID` show them; `resume` takes `acknowledge_gates` and `note`
+  (`--acknowledge`, `--note`), and resuming past an unacknowledged tripped gate is a 409. Anchor sets
+  (`POST /api/eval/tournaments/{id}/anchor-set`, `GET/POST /api/eval/anchor-sets`, `tret eval anchors
+  create|list|resume`) fix 20 pairs of a completed tournament with a majority baseline from a frozen
+  jury; each later tournament of the module re-judges them first and pauses (`anchor_drift`) when more
+  than 3 verdicts changed. Settings `TRET_EVAL_GATE_*` and `TRET_EVAL_ANCHOR_PAIRS`. Migration
+  `c5d1a8f3e726` (`eval_anchor_sets`, three columns on `eval_tournaments`, anchor columns on
+  `eval_matches`, plus the `eval_anchor_runs` spend ledger). `GET .../ratings` pools also carry `pool_key`, `level`, `n`, `band_kind` and `rows`, and a `partial` flag. Only a tripped, blocking gate (`required_acknowledgements`) can be acknowledged, with a note; refit works for paused and cancelled tournaments; the tournament shows its frozen `jury`; the create preview reports `gate_coverage` and the anchor matches; kappa is computed on oriented pairs and trips only with raw agreement below `TRET_EVAL_GATE_AGREEMENT_FLOOR`; a jury with no family left needs a fresh `jury_restore` acknowledgement.
+
 - **Tournament, Engine 1 of the disclosure evaluation engine (experimental, `TRET_EVAL_TOURNAMENT`,
   off by default; needs `TRET_EVAL_JURY`).** Report modules are compared in pairs, only against peers:
   a peer-pool snapshot cuts pools on the NACE ladder (division, then cluster, then section when a

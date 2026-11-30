@@ -90,6 +90,8 @@ def backend_root() -> Path:
 # marker unique to it; append a new entry whenever a migration is added, or a
 # legacy database created by the release that introduced it will be classified
 # as unrecognised (which fails loudly rather than corrupting anything).
+# The one exception is a merge revision, which joins two branches and adds no
+# schema: it has an empty marker tuple and sits after both of its parents.
 Marker = tuple[str, str | None]
 
 REVISION_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
@@ -169,6 +171,12 @@ REVISION_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
          ("eval_matches", None), ("eval_match_runs", None), ("module_ratings", None)),
     ),
     ("c5e8a2d7b941", (("egress_calls", "query_sha256"),)),
+    ("c5d1a8f3e726", (("eval_anchor_sets", None), ("eval_anchor_runs", None), ("eval_matches", "anchor_set_id"), ("eval_tournaments", "diagnostics"))),
+    ("d7b3f1a9c542", (("credibility_passes", None), ("credibility_reviews", None), ("credibility_review_runs", None))),
+    ("e3a9c5d1b784", (("divergence_sets", None), ("spot_checks", None))),
+    # Merge point: the audit fix c5e8a2d7b941 and the evaluation chain c5d1a8f3e726..e3a9c5d1b784
+    # both revise b3f8c2a6d914. It adds no schema, so it carries no markers.
+    ("f6b2d8e4a917", ()),
 )
 
 # Every table any known revision creates. Used to tell "empty database" from
@@ -261,7 +269,12 @@ def plan_schema_upgrade(state: DatabaseState) -> MigrationPlan:
     while prefix < len(statuses) and statuses[prefix][1] == "all":
         prefix += 1
     baseline_index = prefix - 1
-    trailing_evidence = [(rev, st) for rev, st in statuses[prefix:] if st != "none"]
+    # A merge revision (one that joins two branches and adds no schema) carries no markers, so it
+    # is "all" present by definition: it extends the prefix but is never evidence on its own.
+    marker_less = {rev for rev, markers in REVISION_MARKERS if not markers}
+    trailing_evidence = [
+        (rev, st) for rev, st in statuses[prefix:] if st != "none" and rev not in marker_less
+    ]
 
     if baseline_index < 0 or trailing_evidence:
         raise SchemaUpgradeError(

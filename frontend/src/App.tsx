@@ -134,6 +134,7 @@ function Sidebar({
           </NavLink>
         ))}
         {edition !== 'cohort' && <MarketplaceReviewNavItem />}
+        {edition !== 'cohort' && <EvaluationNavItem />}
       </nav>
       {!LIGHT_ONLY && (
         <button
@@ -207,6 +208,17 @@ function MarketplaceReviewNavItem() {
   const probeQuery = useQuery({ queryKey: ['review-queue'], queryFn: api.reviewQueue, retry: false })
   if (!probeQuery.isSuccess) return null
   return <NavLink to="/marketplace-review">Marketplace review</NavLink>
+}
+
+/** The Evaluation nav item exists only where `GET /api/eval/tournaments`
+ *  succeeds (it 404s while the evaluation feature setting is off). */
+function EvaluationNavItem() {
+  // Any one of tournaments, credibility or divergence being on is enough: the page shows whichever sections are enabled.
+  const probeQuery = useQuery({ queryKey: ['eval-tournaments'], queryFn: api.evalTournaments, retry: false })
+  const credProbe = useQuery({ queryKey: ['eval-cred-passes'], queryFn: api.evalCredPasses, retry: false })
+  const divProbe = useQuery({ queryKey: ['eval-div-sets'], queryFn: api.evalDivSets, retry: false })
+  if (!probeQuery.isSuccess && !credProbe.isSuccess && !divProbe.isSuccess) return null
+  return <NavLink to="/evaluation">Evaluation</NavLink>
 }
 
 // ── Workspace switcher ───────────────────────────────────────────────────

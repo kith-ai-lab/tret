@@ -75,7 +75,12 @@ def test_every_revision_is_recoverable_as_a_legacy_baseline(index):
     """A create_all database from *any* past release classifies to that release."""
     plan = plan_schema_upgrade(state_at(index))
     assert plan.kind == "legacy"
-    assert plan.stamp == REVISION_MARKERS[index][0]
+    # A merge revision adds no schema and carries no markers, so a database at the revision
+    # just before it is indistinguishable from one at the merge: it classifies to the merge.
+    expected = index
+    while expected + 1 < len(REVISION_MARKERS) and not REVISION_MARKERS[expected + 1][1]:
+        expected += 1
+    assert plan.stamp == REVISION_MARKERS[expected][0]
 
 
 def test_legacy_at_current_head_stamps_head_and_does_nothing_else():
@@ -159,14 +164,24 @@ def test_revision_markers_match_the_alembic_chain_exactly():
     script = ScriptDirectory.from_config(alembic_config())
     heads = script.get_heads()
     assert len(heads) == 1, f"expected a single Alembic head, found {heads}"
-    chain = [rev.revision for rev in script.walk_revisions()][::-1]  # base → head
-    assert [r for r, _ in REVISION_MARKERS] == chain
+    listed = [r for r, _ in REVISION_MARKERS]
+    assert sorted(listed) == sorted(rev.revision for rev in script.walk_revisions())
+    assert listed[-1] == heads[0]
+    # Oldest first: every revision comes after all of its parents (a merge has two).
+    position = {r: i for i, r in enumerate(listed)}
+    for rev in script.walk_revisions():
+        for parent in rev._all_down_revisions:
+            assert position[parent] < position[rev.revision], f"{rev.revision} listed before {parent}"
 
 
 def test_every_revision_has_at_least_one_marker_no_earlier_revision_has():
     """Markers must be *discriminating*, or two revisions become indistinguishable."""
+    script = ScriptDirectory.from_config(alembic_config())
     seen: set[tuple[str, str | None]] = set()
     for revision, markers in REVISION_MARKERS:
+        if script.get_revision(revision).is_merge_point:
+            assert not markers, f"merge revision {revision} must add no schema"
+            continue
         assert markers, f"{revision} has no markers"
         assert set(markers) - seen, f"{revision} adds nothing not already in an earlier revision"
         seen |= set(markers)
