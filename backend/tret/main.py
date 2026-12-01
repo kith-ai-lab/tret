@@ -32,6 +32,7 @@ from tret.api import (
     eval_jury as eval_jury_api,
     eval_tournaments as eval_tournaments_api,
     findings,
+    footprint as footprint_api,
     guardrails as guardrails_api,
     harnesses,
     lessons as lessons_api,
@@ -487,6 +488,7 @@ def create_app() -> FastAPI:
     app.include_router(chat_files_api.router)
     app.include_router(chat_preview_api.router)
     app.include_router(runs.router)
+    app.include_router(footprint_api.router)
     # Dry-run routing preview (tret/api/routing.py) — reads the same router as
     # a real run but persists nothing; mounted alongside runs.router since it
     # answers the same question a run's own `routing` event does, just before
