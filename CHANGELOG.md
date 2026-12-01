@@ -577,6 +577,11 @@ for what to check on an existing install.
 
 ### Fixed
 
+- **Cancelling a credibility pass no longer leaves a review stuck as `running`.** A review the
+  runner had claimed but not yet started a call for, when the cancel landed, stayed `running` in
+  the cancelled pass for good: cancel leaves the live runner's reviews to it, and the runner
+  stopped without handing it back. The runner now marks it `skipped` (no call was made, nothing is
+  booked). Found as an intermittent CI failure in `test_cancel_books_in_flight_spend_once`.
 - **A workspace's out-of-credit failure no longer cools a model for every workspace.** Billing
   failures are recorded as `outcome_class='billing_failed'` and excluded from the router's shared
   cooldown and its quality priors.
