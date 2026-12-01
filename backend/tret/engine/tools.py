@@ -353,40 +353,51 @@ async def _uploaded_item_ids(ctx: RunContext, *, accepted: bool | None = None) -
     `connected_write` finding in this workspace). `accepted=True` keeps only the
     findings a member accepted as a source (`payload["accepted_as_input"]`),
     `accepted=False` only the rest; `None` is every upload."""
+    uploaded, accepted_ids = await _uploaded_item_id_sets(ctx)
+    if accepted is None:
+        return uploaded
+    return accepted_ids if accepted else uploaded - accepted_ids
+
+
+async def _uploaded_item_id_sets(ctx: RunContext) -> tuple[set[str], set[str]]:
+    """`(every uploaded item id, the accepted-as-source subset)`, from one query."""
     rows = await ctx.db.execute(
         select(Finding.payload)
         .join(Project, Project.id == Finding.project_id)
         .where(Project.workspace_id == ctx.workspace_id, Finding.schema_slug == "connected_write")
     )
-    out: set[str] = set()
+    uploaded: set[str] = set()
+    accepted_ids: set[str] = set()
     for (payload,) in rows.all():
         if not isinstance(payload, dict):
             continue
-        if accepted is not None and bool(payload.get("accepted_as_input")) != accepted:
-            continue
         up = payload.get("upload")
         if isinstance(up, dict) and up.get("item_id"):
-            out.add(str(up["item_id"]))
-    return out
+            uploaded.add(str(up["item_id"]))
+            if payload.get("accepted_as_input"):
+                accepted_ids.add(str(up["item_id"]))
+    return uploaded, accepted_ids
 
 
 async def _written_by_tret(ctx: RunContext, doc: Document) -> bool:
     """True for a document Tret wrote: a generated one, or a connected item under a
     `tret/` folder segment or whose drive item id is one Tret uploaded. A connected
     item a member accepted as a source (`accepted_as_input` on its saved-file
-    finding) is not Tret's, so its figures count as evidence from then on."""
+    finding) is not Tret's, so its figures count as evidence from then on, and
+    `import_table` (which this check gates) can then load it as a dataset."""
     if doc.source_kind == DRAFT_FILE_SOURCE_KIND:
         return True
     if doc.source_kind != CONNECTED_SOURCE_KIND:
         return False
     meta = doc.meta or {}
-    item_id = meta.get("item_id")
-    if item_id and str(item_id) in await _uploaded_item_ids(ctx, accepted=True):
+    item_id = str(meta["item_id"]) if meta.get("item_id") else None
+    uploaded, accepted_ids = await _uploaded_item_id_sets(ctx)  # one query per call
+    if item_id and item_id in accepted_ids:
         return False
     segments = [p.strip().lower() for p in str(meta.get("path") or "").replace("\\", "/").split("/")]
     if "tret" in segments[:-1]:
         return True
-    return bool(item_id) and str(item_id) in await _uploaded_item_ids(ctx)
+    return bool(item_id) and item_id in uploaded
 
 
 def _with_generated_marker(text: str) -> str:
@@ -3721,9 +3732,9 @@ async def _workspace_settings(ctx: RunContext) -> dict | None:
     "import_table",
     "Learning edition. Load a member's CSV/XLSX (a connected file by item_ref, or an attached "
     "document by document_id) into a project dataset, recording the source document and its "
-    "SHA-256. Then run a vetted method on it with run_method(inputs={...: <name>}) or look "
-    "rows up with lookup_dataset. An existing name with different contents is refused: choose a "
-    "new name.",
+    "SHA-256. Then calculate on it with run_analysis(inputs={\"<your name>\": \"<dataset name>\"}). "
+    "A file Tret saved itself cannot be imported unless the member accepted it as a source. An "
+    "existing name with different contents is refused: choose a new name.",
     {
         "type": "object",
         "required": ["name"],
@@ -3815,8 +3826,8 @@ async def import_table(
             "source_document_id": str(doc.id),
             "source_sha256": doc.sha256 if doc.sha256 else ds.schema_json.get("source", {}).get("sha256"),
             "note": (
-                "Member-supplied data, imported as-is. Compute with a vetted method: "
-                f'run_method(method, inputs={{"<method input>": "{ds.name}"}}).'
+                "Member-supplied data, imported as-is. Calculate on it with "
+                f'run_analysis(inputs={{"<name your code reads>": "{ds.name}"}}).'
                 + ("" if created else " (Same file already imported under this name; nothing changed.)")
             ),
         }
@@ -3825,13 +3836,13 @@ async def import_table(
 
 @builtin(
     "run_analysis",
-    "Learning edition, UNVETTED. Run your own Python on project datasets or attached tables in a "
+    "Learning edition, UNVETTED. Run your own Python on imported datasets or attached tables in a "
     "locked-down sandbox (no files, network or imports beyond math, statistics, json, csv, "
     "decimal, fractions, collections, itertools, functools, datetime, re). Read the data from the "
     "`inputs` dict (name -> list of row dicts, every cell a string) and print "
-    'json.dumps({"rows": [...]}) as the LAST line. Use ONLY when no vetted method covers the '
-    "calculation. Results are labelled UNVETTED, are recorded with your code, and may never be cited "
-    "as dataset or method values; every figure you report from one must be called unvetted.",
+    'json.dumps({"rows": [...]}) as the LAST line. Results are labelled UNVETTED, are recorded '
+    "with your code, and may never be cited as verified values; every figure you report from one "
+    "must be called unvetted.",
     {
         "type": "object",
         "required": ["purpose", "code", "inputs"],
@@ -3852,8 +3863,7 @@ async def run_analysis(ctx: RunContext, purpose: str, code: str, inputs: dict | 
     settings_doc = await _workspace_settings(ctx)
     if not analysis_service.lane_enabled(settings_doc):
         raise ToolError(
-            "run_analysis is not available here. Use a vetted method (run_method) or "
-            "lookup_dataset, or say what could not be computed."
+            "run_analysis is not available here. Say what could not be computed."
         )
     if not isinstance(inputs, dict):
         raise ToolError("inputs must be an object mapping names to dataset names or {document_id}")

@@ -13,7 +13,7 @@ from sqlalchemy import select
 from tests import test_learning_files as base
 from tret.api import chat, chat_files
 from tret.config import get_settings
-from tret.db.models import Finding, Run
+from tret.db.models import Finding, Run, WorkspaceMember
 from tret.services import connections as cs
 from tret.services.guardrails import build_catalog, resolve_guardrails, validate_update
 
@@ -27,7 +27,7 @@ TWO = (
 
 
 def _wctx(env):
-    return types.SimpleNamespace(id=env.ws.id)
+    return types.SimpleNamespace(id=env.ws.id, workspace=env.ws, role="approver")
 
 
 class _NoEngine:
@@ -38,6 +38,21 @@ class _NoEngine:
 @pytest.fixture(autouse=True)
 def _engine(monkeypatch):
     monkeypatch.setattr(chat, "get_harness_engine", lambda: _NoEngine())
+
+
+async def _set_role(env, role):
+    await env.db.rollback()
+    member = await env.db.get(WorkspaceMember, (env.user.id, env.ws.id))
+    if member is None:
+        env.db.add(WorkspaceMember(user_id=env.user.id, workspace_id=env.ws.id, role=role))
+    else:
+        member.role = role
+    await env.db.commit()
+
+
+@pytest.fixture(autouse=True)
+async def _sender_is_approver(env):
+    await _set_role(env, "approver")
 
 
 async def _turn(env, reply: str, *, continuation: bool = False, stop_reason=None, status="completed"):
@@ -210,3 +225,65 @@ def test_autosave_guardrail_default_validation_and_catalog():
     assert item["title"] == "Save files automatically"
     assert not any(i["id"] == "autosave" for i in build_catalog(s, standard)["items"])
     assert build_catalog(s, cohort)["member"]["autosave"] is True
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("role,saved", [("analyst", False), ("approver", True), ("admin", True), ("owner", True)])
+async def test_autosave_needs_the_role_manual_save_needs(env, conn, graph, role, saved):
+    await _set_role(env, role)
+    await _turn(env, TWO)
+    assert bool(graph) is saved
+    assert bool(await _findings(env)) is saved
+
+
+async def test_autosave_never_writes_to_the_shared_output_folder(env, conn, graph, monkeypatch):
+    env.conv.connected_folders = []  # no session folder ...
+    await env.db.commit()
+
+    async def _list(db, workspace_id):  # ... but the workspace has an output folder
+        return [cs.WriteTarget(slug="out", label="Out", path="Shared/Out", drive_id="d", item_id="i", site_id="s", web_url="u")]
+
+    monkeypatch.setattr(cs, "list_write_targets", _list)
+    targets, _ = await chat_files._targets_for(env.db, env.ws.id, env.conv)
+    assert [k for _, k in targets] == ["workspace"]  # the manual Save still offers it
+    await _turn(env, TWO)
+    assert graph == [] and await _findings(env) == []
+
+
+async def test_autosave_is_capped_at_ten_blocks(env, conn, graph):
+    reply = "\n".join(f"```md\n# Doc {i}\nx\n```" for i in range(12))
+    await _turn(env, reply)
+    assert len(_mains(graph)) == chat_files.MAX_AUTOSAVE_BLOCKS == 10
+    assert "doc-9-v1.md" in _mains(graph) and "doc-10-v1.md" not in _mains(graph)
+
+
+async def test_concurrent_saves_of_one_stem_get_distinct_versions(env, conn, graph):
+    run = env.run
+    kw = dict(
+        conv=env.conv, workspace_id=env.ws.id, user_id=env.user.id, user_name="U", run=run,
+        kind="session", content="# Plan\nx", version=True, auto=False, message=0, fence=0,
+    )
+    targets, _ = await chat_files._targets_for(env.db, env.ws.id, env.conv)
+    target = targets[0][0]
+    from tret.db.engine import get_session_factory
+
+    async def one():
+        async with get_session_factory()() as db:
+            conv = await db.get(type(env.conv), env.conv.id)
+            run_ = await db.get(Run, run.id)
+            return await chat_files.write_block(
+                db, **{**kw, "conv": conv, "run": run_}, target=target, filename="plan.md"
+            )
+
+    a, b = await asyncio.gather(one(), one())
+    assert sorted([a["requested_filename"], b["requested_filename"]]) == ["plan-v1.md", "plan-v2.md"]
+    assert not chat_files._save_locks  # locks are released
+
+
+async def test_standard_edition_does_not_start_an_autosave_task(env, conn, graph, monkeypatch):
+    env.ws.settings = {"edition": "standard"}
+    await env.db.commit()
+    started = []
+    monkeypatch.setattr(chat, "autosave_reply", lambda *a: started.append(a))
+    await _turn(env, TWO)
+    assert started == []

@@ -13,6 +13,7 @@ from tests.evals.replay_provider import ReplayProvider, ScriptedTurn
 from tests.test_learning_final_fixes import _tool_call_pair
 from tests.test_learning_run_loop import world  # noqa: F401  (fixture)
 from tret.api import accepted_files
+from tret.api.workspace import WorkspaceContext, require_workspace_approver
 from tret.db.models import Document, Finding, Workspace
 from tret.engine import context as context_module
 from tret.engine import tools as tools_module
@@ -83,8 +84,8 @@ def test_cohort_prompt_never_steers_towards_datasets():
 
 
 # ── B: accept a saved file as a source ───────────────────────────────────────
-def _wctx(workspace_id):
-    return types.SimpleNamespace(id=workspace_id)
+def _wctx(workspace, role="approver"):
+    return WorkspaceContext(workspace, role)
 
 
 async def _saved(env, item_id="ITEM-1", status="uploaded", project=None):
@@ -104,7 +105,7 @@ async def _saved(env, item_id="ITEM-1", status="uploaded", project=None):
 
 async def _accept(env, f, ws=None, user=None):
     return await accepted_files.accept_file(
-        f.id, user or env.user, _wctx((ws or env.ws).id), env.db
+        f.id, user or env.user, _wctx(ws or env.ws), env.db
     )
 
 
@@ -115,12 +116,54 @@ async def test_accept_and_unaccept_round_trip(env):
     await env.db.refresh(f)
     assert f.payload["accepted_as_input"]["by"] == "m@example.com"
     assert f.payload["upload"]["item_id"] == "ITEM-1"  # rest of the record untouched
-    listed = await accepted_files.accepted_states(str(f.id), env.user, _wctx(env.ws.id), env.db)
+    listed = await accepted_files.accepted_states(str(f.id), env.user, _wctx(env.ws), env.db)
     assert listed[str(f.id)]["accepted"] is True
-    out = await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws.id), env.db)
+    out = await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws), env.db)
     assert out["accepted"] is False and out["accepted_by"] is None
     await env.db.refresh(f)
-    assert "accepted_as_input" not in f.payload
+    assert f.payload["accepted_as_input"] is None  # current state: not accepted
+
+
+async def test_accept_history_is_kept(env):
+    f = await _saved(env)
+    await _accept(env, f)
+    await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws), env.db)
+    await _accept(env, f)
+    await env.db.refresh(f)
+    hist = f.payload["accepted_history"]
+    assert [h["action"] for h in hist] == ["accept", "unaccept", "accept"]
+    assert all(h["by"] == "m@example.com" and h["at"] for h in hist)
+    assert f.payload["accepted_as_input"]["by"] == "m@example.com"  # current state = last action
+    # un-accepting a file that is not accepted records nothing
+    await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws), env.db)
+    await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws), env.db)
+    await env.db.refresh(f)
+    assert [h["action"] for h in f.payload["accepted_history"]] == ["accept", "unaccept", "accept", "unaccept"]
+
+
+async def test_accepting_needs_the_approver_role_and_the_cohort_edition(env):
+    import inspect
+
+    for fn in (accepted_files.accept_file, accepted_files.unaccept_file):
+        dep = inspect.signature(fn).parameters["ctx"].default.dependency
+        assert dep.__qualname__ == require_workspace_approver.__qualname__  # the Save button's rule
+    with pytest.raises(HTTPException) as e:
+        await require_workspace_approver(_wctx(env.ws, "analyst"))
+    assert e.value.status_code == 403
+    assert await require_workspace_approver(_wctx(env.ws, "owner")) is not None
+    # GET stays open to any member
+    f = await _saved(env)
+    assert (await accepted_files.accepted_states(str(f.id), env.user, _wctx(env.ws, "analyst"), env.db))[str(f.id)]
+    # standard edition: 404 for both
+    env.ws.settings = {"edition": "standard"}
+    await env.db.commit()
+    for call in (
+        lambda: _accept(env, f),
+        lambda: accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws), env.db),
+    ):
+        with pytest.raises(HTTPException) as e:
+            await call()
+        assert e.value.status_code == 404
 
 
 async def test_accept_is_workspace_scoped_and_needs_a_saved_file(env):
@@ -130,14 +173,14 @@ async def test_accept_is_workspace_scoped_and_needs_a_saved_file(env):
     f = await _saved(env)
     for call in (
         lambda: _accept(env, f, ws=other),
-        lambda: accepted_files.unaccept_file(f.id, env.user, _wctx(other.id), env.db),
-        lambda: accepted_files.accept_file(uuid.uuid4(), env.user, _wctx(env.ws.id), env.db),
+        lambda: accepted_files.unaccept_file(f.id, env.user, _wctx(other), env.db),
+        lambda: accepted_files.accept_file(uuid.uuid4(), env.user, _wctx(env.ws), env.db),
     ):
         with pytest.raises(HTTPException) as e:
             await call()
         assert e.value.status_code == 404
     # another workspace sees nothing of it in the batch lookup either
-    assert await accepted_files.accepted_states(str(f.id), env.user, _wctx(other.id), env.db) == {}
+    assert await accepted_files.accepted_states(str(f.id), env.user, _wctx(other), env.db) == {}
     # a file that never reached the folder cannot be accepted
     failed = await _saved(env, item_id="X", status="failed")
     with pytest.raises(HTTPException) as e:
@@ -165,7 +208,7 @@ async def test_written_by_tret_follows_acceptance(env):
     assert await tools_module._written_by_tret(_ctx(env), doc) is False
     # an accepted file elsewhere in the tree is not affected by other items' acceptance
     assert await tools_module._written_by_tret(_ctx(env), _doc(env, item_id="OTHER")) is True
-    await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws.id), env.db)
+    await accepted_files.unaccept_file(f.id, env.user, _wctx(env.ws), env.db)
     assert await tools_module._written_by_tret(_ctx(env), doc) is True
     # draft_file documents are never evidence, accepted or not
     draft = _doc(env)
@@ -194,3 +237,57 @@ async def test_a_number_from_an_accepted_file_counts_as_evidence(env):
 
 def test_guidance_without_the_analysis_lane_does_not_point_at_it():
     assert "run_analysis" not in context_module.COHORT_GUIDANCE_NO_ANALYSIS
+
+
+async def test_uploaded_and_accepted_ids_come_from_one_query(env):
+    f = await _saved(env)
+    await _saved(env, item_id="ITEM-2")
+    await _accept(env, f)
+    uploaded, accepted = await tools_module._uploaded_item_id_sets(_ctx(env))
+    assert uploaded == {"ITEM-1", "ITEM-2"} and accepted == {"ITEM-1"}
+    assert await tools_module._uploaded_item_ids(_ctx(env), accepted=False) == {"ITEM-2"}
+
+
+# ── cohort catalog / import_table ────────────────────────────────────────────
+async def _catalog(env_, edition):
+    from tret.api.chat import _capability_catalog
+
+    env_.ws.settings = {"edition": edition}
+    await env_.db.commit()
+    return await _capability_catalog(env_.db, env_.ws.id, env_.project.id)
+
+
+async def test_cohort_catalog_omits_methods_and_datasets_standard_keeps_them(env):
+    from tret.db.models import Dataset, Pack
+
+    env.db.add(Pack(
+        workspace_id=env.ws.id, slug="kith-cohort", version="0.1.0", doctrine_sha="x", source_path="x",
+        manifest={"task_types": [], "methods": [
+            {"slug": "facility_inventory", "display_name": "Facility inventory", "description": "emissions"}]},
+    ))
+    env.db.add(Dataset(project_id=env.project.id, name="northwood", schema_json={"columns": ["a"]}, row_count=1))
+    await env.db.commit()
+    cohort = await _catalog(env, "cohort")
+    for word in ("run_method", "lookup_dataset", "facility_inventory", "northwood"):
+        assert word not in cohort
+    standard = await _catalog(env, "standard")
+    assert "run_method" in standard and "lookup_dataset" in standard and "facility_inventory" in standard
+
+
+def test_cohort_tool_texts_do_not_name_withheld_tools():
+    for name in ("import_table", "run_analysis"):
+        text = tools_module._BUILTINS[name].description + str(tools_module._BUILTINS[name].parameters)
+        for word in ("run_method", "lookup_dataset", "facility_inventory"):
+            assert word not in text
+
+
+async def test_import_table_is_withheld_when_nothing_could_read_its_datasets(world, monkeypatch):  # noqa: F811
+    from tret.config import get_settings
+
+    await _set_edition(world, "cohort")
+    monkeypatch.setattr(get_settings(), "unvetted_analysis", True)
+    _, provider = await _run(world, ["import_table", "run_analysis"])
+    assert {"import_table", "run_analysis"} <= set(provider.calls[0].tool_names)  # run_analysis reads the datasets
+    monkeypatch.setattr(get_settings(), "unvetted_analysis", False)
+    _, provider = await _run(world, ["import_table", "run_analysis"])
+    assert "import_table" not in provider.calls[0].tool_names

@@ -28,6 +28,8 @@ conversation, auto or manual); nothing is overwritten.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import logging
 import re
@@ -47,6 +49,7 @@ from tret.api.chat_preview import (
     origin_message,
 )
 from tret.api.workspace import (
+    ROLE_RANK,
     WorkspaceContext,
     current_workspace,
     project_in_workspace,
@@ -54,13 +57,49 @@ from tret.api.workspace import (
 )
 from tret.config import get_settings
 from tret.db.engine import get_db, get_session_factory
-from tret.db.models import Conversation, Finding, Project, Run, User, Workspace
+from tret.db.models import Conversation, Finding, Project, Run, User, Workspace, WorkspaceMember
 from tret.engine.tools import MAX_CONNECTED_WRITE_CONTENT_BYTES
 from tret.services import connections as connections_service
 from tret.services.edition import resolve_edition
 from tret.services.guardrails import resolve_guardrails
 
 log = logging.getLogger(__name__)
+
+# Autosave stops at this many blocks per reply; the rest stay available for the Save button.
+MAX_AUTOSAVE_BLOCKS = 10
+
+# One lock per conversation (within this process): version numbers are read from the
+# earlier saves and the new finding is committed under it, so two saves of one stem
+# cannot both become v1.
+_save_locks: dict[uuid.UUID, tuple[asyncio.Lock, int]] = {}
+
+
+@contextlib.asynccontextmanager
+async def _conversation_save_lock(conversation_id: uuid.UUID):
+    lock, users = _save_locks.get(conversation_id) or (asyncio.Lock(), 0)
+    _save_locks[conversation_id] = (lock, users + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        lock, users = _save_locks[conversation_id]
+        if users <= 1:
+            del _save_locks[conversation_id]
+        else:
+            _save_locks[conversation_id] = (lock, users - 1)
+
+
+async def _has_workspace_role(db: AsyncSession, workspace_id: uuid.UUID, user_id: uuid.UUID, min_role: str) -> bool:
+    """Whether `user_id` ranks at or above `min_role` in the workspace: the check
+    `require_workspace_role` makes for a request, for work done outside one."""
+    role = (
+        await db.execute(
+            select(WorkspaceMember.role).where(
+                WorkspaceMember.workspace_id == workspace_id, WorkspaceMember.user_id == user_id
+            )
+        )
+    ).scalar_one_or_none()
+    return role is not None and ROLE_RANK.get(role, -1) >= ROLE_RANK[min_role]
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -357,11 +396,47 @@ async def write_block(
         raise HTTPException(422, "content is empty")
     if len(data) > MAX_CONNECTED_WRITE_CONTENT_BYTES:
         raise HTTPException(413, f"content is {len(data)} bytes, over the {MAX_CONNECTED_WRITE_CONTENT_BYTES} byte limit")
-    safe_name = versioned_name(filename, await _earlier_saves(db, conv)) if version else filename
-
     from tret.engine.tools import _connected_write_content_type  # content type by extension
 
     sha = hashlib.sha256(data).hexdigest()
+    async with _conversation_save_lock(conv.id):
+        safe_name = versioned_name(filename, await _earlier_saves(db, conv)) if version else filename
+        finding = _chat_save_finding(
+            conv=conv, run=run, target=target, kind=kind, safe_name=safe_name, content=content,
+            data=data, sha=sha, user_id=user_id, auto=auto, message=message, fence=fence,
+            content_type=_connected_write_content_type(safe_name),
+        )
+        db.add(finding)
+        await db.flush()
+        finding_id = finding.id
+        await db.commit()
+
+    await _decide(
+        db, finding_id, "approve",
+        "Saved automatically after the chat turn" if auto else "Saved by the member from the chat",
+        approver_id=user_id, approver_name=user_name, workspace_id=workspace_id, auto=True,
+    )
+    saved = await db.get(Finding, finding_id, populate_existing=True)
+    payload = saved.payload or {}
+    upload = payload.get("upload") or {}
+    audit = payload.get("audit") or {}
+    return {
+        "finding_id": str(finding_id),
+        "status": "uploaded" if upload.get("status") == "uploaded" else "failed",
+        # The name actually written: a rename can differ from the one asked for.
+        "filename": (upload.get("path") or "").rpartition("/")[2] or safe_name,
+        "requested_filename": safe_name,
+        "path": upload.get("path"),
+        "web_url": upload.get("web_url"),
+        "sha256": upload.get("sha256") or sha,
+        "audit_filename": audit.get("filename") if audit and not audit.get("error") else None,
+        "error": upload.get("error"),
+    }
+
+
+def _chat_save_finding(
+    *, conv, run, target, kind, safe_name, content, data, sha, user_id, auto, message, fence, content_type
+) -> Finding:
     finding = Finding(
         run_id=run.id,
         project_id=conv.project_id,
@@ -374,7 +449,7 @@ async def write_block(
             "target_path": target.path,
             "filename": safe_name,
             "relative_dir": safe_name.rpartition("/")[0],
-            "content_type": _connected_write_content_type(safe_name),
+            "content_type": content_type,
             "source": {"kind": "inline", "content": content},
             "size": len(data),
             "content_sha256": sha,
@@ -403,32 +478,7 @@ async def write_block(
         },
         status="draft",
     )
-    db.add(finding)
-    await db.flush()
-    finding_id = finding.id
-    await db.commit()
-
-    await _decide(
-        db, finding_id, "approve",
-        "Saved automatically after the chat turn" if auto else "Saved by the member from the chat",
-        approver_id=user_id, approver_name=user_name, workspace_id=workspace_id, auto=True,
-    )
-    saved = await db.get(Finding, finding_id, populate_existing=True)
-    payload = saved.payload or {}
-    upload = payload.get("upload") or {}
-    audit = payload.get("audit") or {}
-    return {
-        "finding_id": str(finding_id),
-        "status": "uploaded" if upload.get("status") == "uploaded" else "failed",
-        # The name actually written: a rename can differ from the one asked for.
-        "filename": (upload.get("path") or "").rpartition("/")[2] or safe_name,
-        "requested_filename": safe_name,
-        "path": upload.get("path"),
-        "web_url": upload.get("web_url"),
-        "sha256": upload.get("sha256") or sha,
-        "audit_filename": audit.get("filename") if audit and not audit.get("error") else None,
-        "error": upload.get("error"),
-    }
+    return finding
 
 
 # ── autosave (cohort edition) ────────────────────────────────────────────────
@@ -532,9 +582,18 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
             if not blocks:
                 return saved
             resolved, _reason = await _targets_for(db, workspace_id, conv)
-            if not resolved:
+            # Only a session folder: never the workspace's shared output folder.
+            session_targets = [(t, k) for t, k in resolved if k == "session"]
+            if not session_targets:
+                log.debug("autosave of conversation %s skipped: no session folder", conversation_id)
                 return saved
-            target, kind = resolved[0]
+            target, kind = session_targets[0]
+            if len(blocks) > MAX_AUTOSAVE_BLOCKS:
+                log.info(
+                    "autosave of conversation %s capped at %d of %d blocks",
+                    conversation_id, MAX_AUTOSAVE_BLOCKS, len(blocks),
+                )
+                blocks = blocks[:MAX_AUTOSAVE_BLOCKS]
             fences = {f.index: f for f in fenced_blocks(text)}
             for index, name, body in blocks:
                 try:
@@ -544,6 +603,10 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
                     user = await db.get(User, run.created_by)
                     if user is None:
                         continue
+                    # The same rule as the Save button: the sender must be an approver or above.
+                    if not await _has_workspace_role(db, workspace_id, user.id, "approver"):
+                        log.debug("autosave of conversation %s skipped: sender is not an approver", conversation_id)
+                        return saved
                     saved.append(
                         await write_block(
                             db,

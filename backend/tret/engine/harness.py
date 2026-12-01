@@ -1844,6 +1844,10 @@ class HarnessEngine:
             # The cohort works from the member's files and the web: datasets and
             # vetted methods only cost it steps (also applies to helper runs).
             edition_withheld += [n for n in enabled_names if n in COHORT_WITHHELD_TOOLS]
+            # import_table's datasets are read only by run_analysis (lookup_dataset
+            # and run_method are withheld), so without that lane it is dead weight.
+            if not get_settings().unvetted_analysis:
+                edition_withheld += [n for n in enabled_names if n == "import_table"]
         if member_withheld or edition_withheld:
             enabled_names = [
                 n for n in enabled_names if n not in member_withheld and n not in edition_withheld

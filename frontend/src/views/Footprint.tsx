@@ -33,12 +33,12 @@ import {
 import { DayChart, HBars } from '../components/footprint/Charts'
 import { HowWorkedOut } from '../components/footprint/HowWorkedOut'
 import '../components/footprint/footprint.css'
+import { formatCredits } from '../components/chat/sessionTotals'
 import {
   NO_ESTIMATE,
   NO_WATER,
   formatCo2eScaled,
   formatCo2eWithBand,
-  formatCost,
   formatCostScaled,
   formatDateTime,
   formatEnergyScaled,
@@ -322,7 +322,7 @@ function Overview({
   return (
     <div className="stack" style={{ gap: 24 }}>
       <div className="fp-tiles">
-        <Tile label="Credits used" value={formatCostScaled(s.credits)} sub={plural(s.topLevelRuns, 'top-level run')} />
+        <Tile label="Credits used" value={formatCredits(s.credits)} sub={plural(s.topLevelRuns, 'top-level run')} />
         <Tile
           label="CO₂e estimate"
           value={co2e}
@@ -414,7 +414,7 @@ function Overview({
               key: g.key,
               label: g.label,
               value: g.summary.credits,
-              text: formatCostScaled(g.summary.credits),
+              text: formatCredits(g.summary.credits),
             }))}
           />
         )}
@@ -522,7 +522,7 @@ function SessionsTab({
             </td>
             <td>{r.group}</td>
             <td className="num">{r.runs.length.toLocaleString('en-US')}</td>
-            <td className="num">{formatCostScaled(r.summary.credits)}</td>
+            <td className="num">{formatCredits(r.summary.credits)}</td>
             <td className="num">{formatCo2eScaled(r.summary.co2eG) ?? NO_ESTIMATE}</td>
             <td>{r.models.join(', ')}</td>
             <td>{r.last ? formatDateTime(r.last) : '—'}</td>
@@ -540,7 +540,7 @@ function plainRunSummary(r: FootprintRun, title: string | null): string {
     r.status === 'completed' ? 'finished' : r.status.replace(/_/g, ' '),
     secs !== null ? `in ${secs < 10 ? secs.toFixed(1) : Math.round(secs)} s` : null,
   ].filter(Boolean)
-  const tokens = `It read ${formatTokens(r.input_tokens + r.cache_read_tokens + r.cache_write_tokens)} tokens and wrote ${formatTokens(r.output_tokens)}, costing ${formatCost(r.cost_usd)}`
+  const tokens = `It read ${formatTokens(r.input_tokens + r.cache_read_tokens + r.cache_write_tokens)} tokens and wrote ${formatTokens(r.output_tokens)}, using ${formatCredits(r.cost_usd)} credits`
   const footprint =
     r.co2e_g === null
       ? 'No carbon estimate was recorded for it.'
@@ -597,7 +597,7 @@ function RunsTab({ runs, titles }: { runs: FootprintRun[]; titles: ReadonlyMap<s
                   <td className="num">
                     {formatTokens(r.input_tokens + r.cache_read_tokens + r.cache_write_tokens)} / {formatTokens(r.output_tokens)}
                   </td>
-                  <td className="num">{formatCost(r.cost_usd)}</td>
+                  <td className="num">{formatCredits(r.cost_usd)}</td>
                   <td className="num">{formatEnergyScaled(r.energy_wh) ?? NO_ESTIMATE}</td>
                   <td className="num">{formatCo2eScaled(r.co2e_g) ?? NO_ESTIMATE}</td>
                   <td className="num">{secs === null ? '—' : `${secs < 10 ? secs.toFixed(1) : Math.round(secs)} s`}</td>
@@ -640,7 +640,7 @@ function ModelsTab({ runs }: { runs: FootprintRun[] }) {
               key: g.key,
               label: g.label,
               value: g.summary.credits,
-              text: formatCostScaled(g.summary.credits),
+              text: formatCredits(g.summary.credits),
             }))}
           />
         </section>
@@ -675,7 +675,7 @@ function ModelsTab({ runs }: { runs: FootprintRun[] }) {
             <tr key={g.key}>
               <td>{g.label}</td>
               <td className="num">{g.runs.length.toLocaleString('en-US')}</td>
-              <td className="num">{formatCostScaled(g.summary.credits)}</td>
+              <td className="num">{formatCredits(g.summary.credits)}</td>
               <td className="num">{formatCo2eScaled(g.summary.co2eG) ?? NO_ESTIMATE}</td>
             </tr>
           ))}

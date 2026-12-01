@@ -23,6 +23,7 @@ from tret.api.auth import current_user
 from tret.api.chat_files import autosave_reply
 from tret.api.connections import USE_ACTION, require_connections_gate
 from tret.api.workspace import WorkspaceContext, current_project, current_workspace, project_in_workspace
+from tret.config import get_settings
 from tret.db.engine import get_db, get_session_factory
 from tret.db.models import (
     AnalysisRun,
@@ -36,6 +37,7 @@ from tret.db.models import (
     Project,
     Run,
     User,
+    Workspace,
 )
 from tret.engine.harness import get_harness_engine
 from tret.engine.tools import DELEGATION_TOOLS
@@ -50,6 +52,7 @@ from tret.services.connections import (
 )
 from tret.services.emissions import emission_summary_fields, energy_wh_field
 from tret.services.emissions_v3_wiring import method_v3_of, public_routing
+from tret.services.edition import resolve_edition
 from tret.services.reconcile import NON_TERMINAL_STATUSES
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -113,6 +116,11 @@ async def _active_run_id(db: AsyncSession, conversation_id: uuid.UUID) -> str | 
     return str(run_id) if run_id is not None else None
 
 
+async def _is_cohort_workspace(db: AsyncSession, workspace_id) -> bool:
+    ws = await db.get(Workspace, workspace_id)
+    return resolve_edition(ws.settings if ws else None, get_settings().edition) == "cohort"
+
+
 async def _capability_catalog(db: AsyncSession, workspace_id, project_id) -> str:
     """Snapshot of this workspace's installed pack task types, persisted with
     each chat run.
@@ -161,6 +169,11 @@ async def _capability_catalog(db: AsyncSession, workspace_id, project_id) -> str
                 )
     if len(lines) == 1:
         lines.append("(no specialist tasks installed)")
+
+    # The cohort edition withholds run_method and lookup_dataset, so it is not told
+    # about the methods and datasets they would reach.
+    if await _is_cohort_workspace(db, workspace_id):
+        return "\n".join(lines)
 
     all_packs = (
         await db.execute(select(Pack).where(Pack.workspace_id == workspace_id))
@@ -1134,6 +1147,10 @@ async def _execute_and_record(run_id: uuid.UUID, conversation_id: uuid.UUID) -> 
         conv.messages = [*(conv.messages or []), _assistant_message(run)]
         last_message = len(conv.messages) - 1
         await db.commit()
+        project = await db.get(Project, conv.project_id)
+        cohort = project is not None and await _is_cohort_workspace(db, project.workspace_id)
+    if not cohort:
+        return
     # Cohort autosave runs behind the turn: its completion events never wait for
     # an upload, and `autosave_reply` never raises.
     task = asyncio.create_task(autosave_reply(conversation_id, last_message))

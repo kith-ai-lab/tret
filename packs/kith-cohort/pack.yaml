@@ -25,7 +25,6 @@ methods:
       non-empty activity cell with no matching factor is reported as a skipped
       row with its reason and is never estimated. Run it on a member's file by
       importing it with import_table and passing inputs={"activity": "<dataset>"}.
-      Emissions figures must come from this method, never from estimation.
     entrypoint: methods/facility_inventory.py
     params_schema:
       subregion_map: { type: object, description: "Optional {facility_id: eGRID subregion code}; facilities without an entry use the state rate" }
