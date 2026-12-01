@@ -100,11 +100,21 @@ def gates(monkeypatch):
         monkeypatch.setattr(s, k, v)
 
 
+def set_length_gate(monkeypatch, armed: bool) -> None:
+    """Arm the length-bias gate at its default thresholds, or disarm it (|r| never exceeds 1.0).
+
+    Arm it only around a tournament whose juror prefers the longer text. A by-strength juror on the
+    14-module corpus still shows a chance length correlation (member ids are random uuids): |r|
+    passed the 0.6 pause line in 2 of 80 runs, which paused a tournament a test expected to
+    complete."""
+    monkeypatch.setattr(get_settings(), "eval_gate_length_r_pause", 0.6 if armed else 1.0)
+    monkeypatch.setattr(get_settings(), "eval_gate_length_r_warn", 0.4 if armed else 1.0)
+
+
 @pytest.fixture
 def length_gate(gates, monkeypatch):
     """The length-bias thresholds at their defaults, for the tests whose fake juror prefers the longer text."""
-    monkeypatch.setattr(get_settings(), "eval_gate_length_r_pause", 0.6)
-    monkeypatch.setattr(get_settings(), "eval_gate_length_r_warn", 0.4)
+    set_length_gate(monkeypatch, True)
 
 
 def client(env, role="approver", state=None):

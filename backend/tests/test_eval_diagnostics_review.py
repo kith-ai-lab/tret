@@ -32,6 +32,7 @@ from tests.test_eval_diagnostics import (  # noqa: F401 - fixtures and helpers
     play,
     position,
     resume,
+    set_length_gate,
     state,
 )
 from tret.config import get_settings
@@ -90,7 +91,7 @@ def test_an_old_flip_rate_acknowledgement_never_restores_the_jury(env, gates, no
     assert fetch(env.world, lambda db: db.get(EvalTournament, tid)).dropped_families  # nothing was restored
 
 
-def test_refit_works_for_paused_and_cancelled_tournaments_as_partial(env, gates, length_gate):
+def test_refit_works_for_paused_and_cancelled_tournaments_as_partial(env, gates, length_gate, monkeypatch):
     corpus(env.world)
     install(env, longer)
     tid = play(env)
@@ -112,6 +113,7 @@ def test_refit_works_for_paused_and_cancelled_tournaments_as_partial(env, gates,
         assert c.post(f"/api/eval/tournaments/{tid}/cancel").json()["status"] == "cancelled"  # cancel works from paused
         assert c.post(f"/api/eval/tournaments/{tid}/refit").json()["summary"]["partial"] is True  # and refit after it
     assert len(env.juror.calls) == calls
+    set_length_gate(monkeypatch, False)  # by strength now: a chance length correlation must not pause it
     install(env)
     done = play(env)  # a completed one is not partial
     with client(env) as c:
@@ -276,11 +278,12 @@ def test_the_baseline_heartbeat_keeps_the_lease_and_stops_when_it_is_lost(env, g
 
 
 # ── E: the anchor phase on a resume ──────────────────────────────────────────────────────────────
-def test_the_anchor_phase_on_a_resume_only_replaces_its_own_gate(env, gates, length_gate, monkeypatch):
+def test_the_anchor_phase_on_a_resume_only_replaces_its_own_gate(env, gates, monkeypatch):
     corpus(env.world)
-    first = play(env)
+    first = play(env)  # by strength, length gate off: it has to complete for the anchor set
     make_set(env, first)
     monkeypatch.setattr(get_settings(), "eval_gate_anchor_changes_pause", 6)  # the longer-is-better jury moves some anchors: let it
+    set_length_gate(monkeypatch, True)
     install(env, longer)
     second = play(env)  # anchors judged and fine, then paused by length_bias
     t = state(env, second)[0]
