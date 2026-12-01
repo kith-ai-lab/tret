@@ -446,6 +446,15 @@ for what to check on an existing install.
 
 ### Changed
 
+- **HTML deliverables open on the rendered preview.** The block's toolbar now has a
+  Preview | Code switch; the source is shown only under Code. The sandboxed frame is unchanged,
+  and it loads lazily, so a long session does not fetch every preview at once.
+- **Cohort composer: Priority and the model sit next to Send.** The full-width Priority select
+  above the message box is replaced by a small "Balanced ⌄" menu at the bottom right of the box
+  (one-line description per option, tooltip on hover), with the text on its own row above. Beside
+  it, the model that answered the session's latest reply (a harness's pinned model if it has one,
+  "Auto" before the first reply); it never guesses the router's next pick. The standard edition's
+  composer is unchanged.
 - **The compose backend runs as uid 10001**, like the Fly image: the shared entrypoint fixes the
   storage volume's ownership as root, then drops privileges.
 - **Telemetry ingest limits each sender** to 3 reports a minute (Workers Rate Limiting, keyed on

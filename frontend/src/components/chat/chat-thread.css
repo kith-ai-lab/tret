@@ -104,22 +104,154 @@
   cursor: default;
 }
 
-/* ── Priority control (cohort) ── */
-.chat-priority {
+/* ── Cohort composer: text on top, a toolbar row under it ── */
+.chat-inputbox.stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.chat-inputbox.stacked textarea {
+  flex: none;
+  width: 100%;
+}
+
+.chat-inputbar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-  font-size: 12px;
+  gap: 4px;
+  min-width: 0;
+}
+
+.chat-inputbar-spacer {
+  flex: 1;
+}
+
+/* Priority: a quiet text button beside Send, like a chat app's model picker. */
+.chat-priority-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.chat-priority-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.chat-priority-btn:hover,
+.chat-priority-btn[aria-expanded='true'] {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.chat-priority-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.chat-plus-menu.chat-priority-menu {
+  left: auto;
+  right: 0;
+  min-width: 270px;
+}
+
+.chat-priority-menu-head {
+  padding: 6px 10px 4px;
+  font-family: var(--sans);
+  font-size: 11px;
   color: var(--text-muted);
 }
 
-.chat-priority select {
+.chat-priority-item-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.chat-priority-item-label svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+/* The model beside Priority: information, not a control. */
+.chat-model-wrap {
+  min-width: 0;
+}
+
+.chat-model-label {
+  display: block;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+  font-family: var(--mono);
   font-size: 11.5px;
-  padding: 3px 8px;
-  border-radius: 12px;
-  color: var(--text);
-  background: var(--bg-panel);
+  color: var(--text-muted);
+  cursor: default;
+  outline: none;
+  border-radius: 4px;
+}
+
+.chat-model-label:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+/* Hover tooltip: a small dark bubble above, right-aligned so it never runs
+   past the composer's right edge. Shown after a short delay, and on keyboard
+   focus; hidden while the element's own menu is open. */
+.chat-tip {
+  position: relative;
+  display: inline-flex;
+}
+
+.chat-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  width: max-content;
+  max-width: 260px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--text);
+  color: var(--bg);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.chat-tip:hover::after,
+.chat-tip:has(:focus-visible)::after {
+  opacity: 1;
+  transform: none;
+  transition-delay: 0.35s;
+}
+
+.chat-tip.open::after {
+  display: none;
 }
 
 /* ── Checks bar ── */
@@ -304,6 +436,28 @@
   border: none;
   border-bottom: 1px solid var(--border-subtle);
   background: #ffffff;
+}
+
+/* Preview | Code: one segmented control; Preview is the default. */
+.html-preview-tabs {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.html-preview-bar .html-preview-tabs button {
+  border: none;
+  border-radius: 0;
+}
+
+.html-preview-bar .html-preview-tabs button + button {
+  border-left: 1px solid var(--border);
+}
+
+.html-preview-bar .html-preview-tabs button[aria-pressed='true'] {
+  background: var(--accent-dim);
+  color: var(--accent);
 }
 
 .html-preview .md-pre {

@@ -23,6 +23,7 @@ import { createSendLock, runExclusive, shouldFlushQueue } from '../components/ch
 import '../components/chat/chat-thread.css'
 import { DelegatedWork, DelegatedWorkDisclosure } from '../components/chat/DelegatedWork'
 import { DocumentPaneLayout } from '../components/chat/documentPaneContext'
+import { ModelLabel, PriorityMenu } from '../components/chat/PriorityMenu'
 import { SessionRail } from '../components/chat/SessionRail'
 import {
   ComposerPlusMenu,
@@ -567,6 +568,9 @@ export function Chat() {
   const harnessSelectValue = conversation ? conversation.harness_id : selectedHarnessId
 
   const messages = conversation?.messages ?? []
+  // The cohort composer's model label: who answered the latest reply. A pinned
+  // harness model, when there is one, is shown instead (ModelLabel).
+  const lastModel = [...messages].reverse().find((m) => m.role === 'assistant' && m.model_used)?.model_used ?? null
   const showLive = !!pending && pending.conversationId === selectedId
   const isLanding = !selectedId && !inFlight && messages.length === 0
   const threadLoading = !!selectedId && conversationQuery.isLoading && !pending
@@ -675,6 +679,7 @@ export function Chat() {
                   onAddFiles={addFiles}
                   onRemoveAttachment={removeAttachment}
                   {...folderProps}
+                  lastModel={lastModel}
                 />
                 {/* Cohort hides Approvals, so the hint would point nowhere. */}
                 {!allAutoApproved && !cohort && (
@@ -1304,6 +1309,7 @@ function Composer({
   onAddFolders,
   onRemoveFolder,
   connectReturnTo,
+  lastModel,
 }: {
   value: string
   onChange: (v: string) => void
@@ -1339,7 +1345,12 @@ function Composer({
   onRemoveFolder: (folder: SessionFolder) => void
   /** In-app path the "+" menu's Microsoft sign-in returns to. */
   connectReturnTo?: string
+  /** The model that answered this session's latest reply (cohort model label). */
+  lastModel?: string | null
 }) {
+  // Cohort: Priority and the model label sit inside the box, bottom right,
+  // with the text on its own row above them.
+  const lean = useEdition() === 'cohort'
   const [pickerOpen, setPickerOpen] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -1396,6 +1407,71 @@ function Composer({
     const files = Array.from(e.dataTransfer.files)
     if (files.length > 0) onAddFiles(files)
   }
+
+  // The same three pieces in either layout: the "+" menu (with its hidden file
+  // input), the text box, and Send/Stop.
+  const plusMenu = (
+    <>
+      <ComposerPlusMenu
+        disabled={false}
+        folderDisabled={folderBusy}
+        onUploadFiles={() => fileInputRef.current?.click()}
+        onAddFolder={() => setPickerOpen(true)}
+        returnTo={connectReturnTo}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? [])
+          e.target.value = ''
+          if (files.length > 0) onAddFiles(files)
+        }}
+      />
+    </>
+  )
+  const textarea = (
+    <textarea
+      ref={ref}
+      rows={1}
+      value={value}
+      placeholder={busy ? 'Type your next message — it sends when Tret finishes' : 'Message tret…'}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={onKeyDown}
+      autoFocus={autoFocus}
+    />
+  )
+  const sendButtons = (
+    <>
+      {busy && onStop && (
+        <button
+          className="chat-send"
+          onClick={onStop}
+          disabled={stopping}
+          aria-label="Stop reply"
+          title="Stops this reply. You are charged only for work done so far."
+        >
+          <StopIcon />
+        </button>
+      )}
+      {(!busy || !onStop || value.trim() !== '') && (
+        <button
+          className="chat-send"
+          onClick={onSend}
+          disabled={!value.trim() || !!blockReason || (busy && !!queued)}
+          aria-label={busy ? 'Queue message' : 'Send message'}
+          title={
+            blockReason ??
+            (busy ? (queued ? 'One message is already queued' : 'Queue — sends when Tret finishes') : 'Send (Enter)')
+          }
+        >
+          <SendIcon />
+        </button>
+      )}
+    </>
+  )
 
   return (
     <div
@@ -1471,71 +1547,29 @@ function Composer({
           onAddFolders(picked)
         }}
       />
-      <div className="chat-inputbox">
-        <ComposerPlusMenu
-          disabled={false}
-          folderDisabled={folderBusy}
-          onUploadFiles={() => fileInputRef.current?.click()}
-          onAddFolder={() => setPickerOpen(true)}
-          returnTo={connectReturnTo}
-        />
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => {
-            const files = Array.from(e.target.files ?? [])
-            e.target.value = ''
-            if (files.length > 0) onAddFiles(files)
-          }}
-        />
-        <textarea
-          ref={ref}
-          rows={1}
-          value={value}
-          placeholder={busy ? 'Type your next message — it sends when Tret finishes' : 'Message tret…'}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={onKeyDown}
-          autoFocus={autoFocus}
-        />
-        {busy && onStop && (
-          <button
-            className="chat-send"
-            onClick={onStop}
-            disabled={stopping}
-            aria-label="Stop reply"
-            title="Stops this reply. You are charged only for work done so far."
-          >
-            <StopIcon />
-          </button>
-        )}
-        {(!busy || !onStop || value.trim() !== '') && (
-          <button
-            className="chat-send"
-            onClick={onSend}
-            disabled={!value.trim() || !!blockReason || (busy && !!queued)}
-            aria-label={busy ? 'Queue message' : 'Send message'}
-            title={
-              blockReason ??
-              (busy ? (queued ? 'One message is already queued' : 'Queue — sends when Tret finishes') : 'Send (Enter)')
-            }
-          >
-            <SendIcon />
-          </button>
+      <div className={`chat-inputbox${lean ? ' stacked' : ''}`}>
+        {lean ? (
+          <>
+            {textarea}
+            <div className="chat-inputbar">
+              {plusMenu}
+              <span className="chat-inputbar-spacer" />
+              <ModelLabel lastModel={lastModel} policy={policy} />
+              <PriorityMenu objective={objective} onChange={onObjectiveChange} />
+              {sendButtons}
+            </div>
+          </>
+        ) : (
+          <>
+            {plusMenu}
+            {textarea}
+            {sendButtons}
+          </>
         )}
       </div>
     </div>
   )
 }
-
-/** R27: cohort wording for the routing objective. */
-const PRIORITY_OPTIONS: [string, string][] = [
-  ['balanced', 'Balanced'],
-  ['eco', 'Lower climate impact'],
-  ['token_conservation', 'Lower cost'],
-  ['quality', 'Best quality'],
-]
 
 /** Model-selection controls: which objective the router optimizes for, and an
  *  optional model pin, both for this message only. Neither pre-selects
@@ -1575,26 +1609,9 @@ function ComposerControls({
   // see) still needs its own option, same reasoning as ModelSelect: dropping
   // it would make the select silently fall back to a different harness.
   const harnessKnown = harnesses.some((h) => h.id === harnessValue)
-  if (lean) {
-    // R27: a plain trade-off control; the router objective, in words.
-    return (
-      <div className="chat-priority">
-        <label htmlFor="chat-priority-select">Priority</label>
-        <select
-          id="chat-priority-select"
-          value={objective || 'balanced'}
-          onChange={(e) => onObjectiveChange(e.target.value)}
-          title={objectiveDescription(objective || 'balanced')}
-        >
-          {PRIORITY_OPTIONS.map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </div>
-    )
-  }
+  // R27: cohort shows the objective as "Priority", inside the input box next
+  // to Send (PriorityMenu, rendered by Composer), so nothing sits above it.
+  if (lean) return null
   return (
     <div className="chat-controls">
       <span className="chat-control">
