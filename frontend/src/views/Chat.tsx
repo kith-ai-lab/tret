@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { type DragEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type DragEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 
 import {
@@ -19,12 +19,19 @@ import {
 import { useRunStream } from '../api/useRunStream'
 import { BatchCards } from '../components/chat/BatchCard'
 import { ChecksBar, SavedFileChips } from '../components/chat/ChecksBar'
+import { type DisplayTurn, joinedContent, saveableBlocks, threadItems } from '../components/chat/deliverables'
+import { FolderChooserProvider, SaveAll } from '../components/chat/SaveToFolder'
 import { createSendLock, runExclusive, shouldFlushQueue } from '../components/chat/sendLock'
 import '../components/chat/chat-thread.css'
 import { DelegatedWork, DelegatedWorkDisclosure } from '../components/chat/DelegatedWork'
 import { DocumentPaneLayout } from '../components/chat/documentPaneContext'
 import { ModelLabel, PriorityMenu } from '../components/chat/PriorityMenu'
+import { SessionPanel } from '../components/chat/SessionPanel'
 import { SessionRail } from '../components/chat/SessionRail'
+import { formatCredits, formatGrams } from '../components/chat/sessionTotals'
+import { modelDisplayName } from '../components/chat/modelNames'
+import { liveSteps, toolLabel } from '../components/chat/toolLabels'
+import { defaultSessionFolders } from '../components/chat/defaultFolders'
 import {
   ComposerPlusMenu,
   FolderChips,
@@ -93,6 +100,11 @@ const EXAMPLE_PROMPTS = [
 ]
 
 /** `active_run_id` from a 409 "reply still in progress" refusal, else null. */
+/** Cohort: when to refetch the conversation after a reply lands, to pick up files
+ *  the server autosaved after the turn ended. */
+const AUTOSAVE_REFETCH_DELAYS_MS = [4000, 12000]
+const SUMMARY_PANEL_STORAGE_KEY = 'tret.chat.summaryPanel'
+
 function activeRunIdOf409(error: unknown): string | null {
   if (!(error instanceof ApiError) || error.status !== 409) return null
   const body = error.body as { active_run_id?: unknown } | undefined
@@ -141,7 +153,7 @@ export function Chat() {
   const wording = chatWording(useEdition())
   // Folders picked on the landing screen, before a conversation exists. They
   // ride along on the create-conversation request at first send.
-  const [landingFolders, setLandingFolders] = useState<SessionFolder[]>([])
+  const [landingOverride, setLandingOverride] = useState<SessionFolder[] | null>(null)
   const [createError, setCreateError] = useState<string | null>(null)
   // R15: taken synchronously at the top of `send`, released when the request
   // settles. React state alone cannot stop two Enters in one tick.
@@ -159,6 +171,13 @@ export function Chat() {
   // here only to notice a workspace switch — see the reset effect below.
   const meQuery = useQuery({ queryKey: ['me'], queryFn: api.me, staleTime: Infinity })
   const workspaceId = meQuery.data?.current_workspace_id ?? null
+  // The landing screen shows the folders a new session would inherit (the
+  // user's last session's) as removable chips, until the user edits the list.
+  // The create call then always sends the list explicitly.
+  const landingFolders = useMemo(
+    () => landingOverride ?? defaultSessionFolders(conversationsQuery.data ?? [], meQuery.data?.id),
+    [landingOverride, conversationsQuery.data, meQuery.data?.id],
+  )
   // When every category is approved automatically nothing waits in Approvals,
   // so the "responses are drafts" hint would be wrong. Fails open: while loading
   // or on error the hint stays.
@@ -291,6 +310,26 @@ export function Chat() {
 
   const stream = useRunStream(pending?.runId ?? null)
 
+  // Cohort "Session summary" panel: open/closed is remembered per browser.
+  const [summaryOpen, setSummaryOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SUMMARY_PANEL_STORAGE_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  const toggleSummary = () =>
+    setSummaryOpen((open) => {
+      try {
+        localStorage.setItem(SUMMARY_PANEL_STORAGE_KEY, open ? '0' : '1')
+      } catch {
+        // storage blocked: the panel still toggles for this visit
+      }
+      return !open
+    })
+  // Set the moment a turn's reply lands (cohort); drives the late refetches below.
+  const [settled, setSettled] = useState<{ conversationId: string } | null>(null)
+
   // While a turn is in flight, poll the conversation until the assistant
   // message for that run is appended server-side. Manual interval (not
   // refetchInterval) so polling continues even in unfocused/background tabs.
@@ -310,10 +349,24 @@ export function Chat() {
     )
     if (landed) {
       setPending(null)
+      if (cohort) setSettled({ conversationId: pending.conversationId })
       queryClient.invalidateQueries({ queryKey: ['conversations'] })
       queryClient.invalidateQueries({ queryKey: ['runs'] })
     }
-  }, [conversationQuery.data, pending, queryClient])
+  }, [conversationQuery.data, pending, queryClient, cohort])
+
+  // Cohort autosave runs on the server just after a turn ends, so its saved-file
+  // chips only appear on a later refetch: look again ~4 s and ~12 s after the
+  // reply landed. Timers are cancelled on unmount or when the session changes.
+  useEffect(() => {
+    if (!settled || settled.conversationId !== selectedId) return
+    const timers = AUTOSAVE_REFETCH_DELAYS_MS.map((ms) =>
+      window.setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: ['conversation', settled.conversationId] })
+      }, ms),
+    )
+    return () => timers.forEach((t) => window.clearTimeout(t))
+  }, [settled, selectedId, queryClient])
 
   // Resume after a reload (or after returning to a conversation whose reply is
   // still being generated): the server reports its live run, so re-subscribe.
@@ -338,7 +391,7 @@ export function Chat() {
     setQueued(null)
     setDraft('')
     setAttachments([])
-    setLandingFolders([])
+    setLandingOverride(null)
     setCreateError(null)
     setSelectedId(null)
   }, [])
@@ -386,6 +439,9 @@ export function Chat() {
         prev ? { ...prev, ...data } : data,
       )
       queryClient.invalidateQueries({ queryKey: ['conversations'] })
+      // Save buttons already on screen read this: a folder attached (or removed)
+      // now changes where they can save, with no reload.
+      queryClient.invalidateQueries({ queryKey: ['write-targets', id] })
     },
   })
   useEffect(() => {
@@ -401,6 +457,7 @@ export function Chat() {
       conversationId,
       text,
       documentIds,
+      source,
     }: {
       conversationId: string
       text: string
@@ -411,6 +468,8 @@ export function Chat() {
         model_override: modelOverride || undefined,
         objective: objective || undefined,
         document_ids: documentIds,
+        // The Continue button: the reply is the rest of the cut-off one.
+        continuation: source === 'continue',
       }),
     onSuccess: (data, { documentIds }) => {
       // Only the chips this send carried: a file attached while the landing
@@ -464,16 +523,20 @@ export function Chat() {
   const folderBusy = foldersMutation.isPending || (!!selectedId && !conversationNow)
   const addFolders = (picked: SessionFolder[]) => {
     if (!selectedId) {
-      setLandingFolders((prev) => mergeFolders(prev, picked))
+      setLandingOverride(mergeFolders(landingFolders, picked))
       return
     }
     foldersMutation.mutate({ id: selectedId, folders: mergeFolders(folderList, picked) })
   }
   const removeFolder = (folder: SessionFolder) => {
     const next = folderList.filter((f) => !(f.drive_id === folder.drive_id && f.item_id === folder.item_id))
-    if (!selectedId) setLandingFolders(next)
+    if (!selectedId) setLandingOverride(next)
     else foldersMutation.mutate({ id: selectedId, folders: next })
   }
+  // "Choose folder…" on a Save button: the same picker as the composer's "+"
+  // menu, attaching the pick to this session through the same mutation.
+  const [savePickerOpen, setSavePickerOpen] = useState(false)
+  const openSavePicker = useCallback(() => setSavePickerOpen(true), [])
   const folderProps = {
     folders: folderList,
     folderBusy,
@@ -492,7 +555,8 @@ export function Chat() {
     // was typed afterwards and must survive.
     async (text: string, source: SendSource = 'composer') => {
       const trimmed = text.trim()
-      if (!trimmed || attachmentBlockReason(attachments)) return
+      // A Continue carries no attachments, so an unfinished upload does not block it.
+      if (!trimmed || (source !== 'continue' && attachmentBlockReason(attachments))) return
       // R15: a second Enter while a send is still being set up (including the
       // new-session create) is ignored outright — never a second session.
       if (sendLock.held) return
@@ -505,7 +569,12 @@ export function Chat() {
         return
       }
       await runExclusive(sendLock, async () => {
-        const documentIds = attachments.flatMap((a) => (a.status === 'done' && a.docId ? [a.docId] : []))
+        // Continue finishes the previous reply: it sends no attachments and leaves
+        // the composer's chips alone for the next real message.
+        const documentIds =
+          source === 'continue'
+            ? []
+            : attachments.flatMap((a) => (a.status === 'done' && a.docId ? [a.docId] : []))
         let conversationId = selectedId
         setCreateError(null)
         if (!conversationId) {
@@ -523,7 +592,7 @@ export function Chat() {
           queryClient.setQueryData(['conversation', conv.id], conv)
           queryClient.invalidateQueries({ queryKey: ['conversations'] })
           setSelectedId(conv.id)
-          setLandingFolders([])
+          setLandingOverride(null)
           conversationId = conv.id
         }
         if (source === 'composer') setDraft('')
@@ -611,6 +680,17 @@ export function Chat() {
           <div className="chat-topbar-title">
             {conversation?.title ?? (isLanding ? wording.newChat : 'tret')}
           </div>
+          {cohort && !isLanding && (
+            <button
+              type="button"
+              className="session-summary-btn"
+              aria-pressed={summaryOpen}
+              onClick={toggleSummary}
+              title="Credits, emissions and context for the whole session"
+            >
+              Session summary
+            </button>
+          )}
           <button className="icon-btn" title={wording.newChat} onClick={startNewChat} aria-label={wording.newChat}>
             <PlusIcon />
           </button>
@@ -639,7 +719,9 @@ export function Chat() {
             error={createError}
           />
         ) : (
-          <>
+          <div className={cohort ? 'chat-with-panel' : 'chat-main-fill'} style={cohort ? undefined : { display: 'contents' }}>
+          <div className={cohort ? 'chat-body-col' : undefined} style={cohort ? undefined : { display: 'contents' }}>
+          <FolderChooserProvider value={openSavePicker}>
             <Thread
               messages={messages}
               loading={threadLoading}
@@ -652,6 +734,9 @@ export function Chat() {
               conversationId={selectedId}
               onContinue={() => void send(CONTINUE_PROMPT, 'continue')}
               canContinue={!inFlight && !sendLock.held}
+              onStop={pendingRunId ? () => cancelMutation.mutate(pendingRunId) : undefined}
+              stopping={stopping}
+              models={modelsQuery.data ?? []}
             />
             <div className="chat-composer-dock">
               <div className="chat-column">
@@ -689,7 +774,25 @@ export function Chat() {
                 )}
               </div>
             </div>
-          </>
+            <FolderPickerModal
+              open={savePickerOpen}
+              onClose={() => setSavePickerOpen(false)}
+              attached={folderList}
+              onConfirm={(picked) => {
+                setSavePickerOpen(false)
+                addFolders(picked)
+              }}
+            />
+          </FolderChooserProvider>
+          </div>
+          {cohort && summaryOpen && (
+            <SessionPanel
+              messages={messages}
+              models={modelsQuery.data ?? []}
+              onClose={toggleSummary}
+            />
+          )}
+          </div>
         )}
       </div>
     </DocumentPaneLayout>
@@ -822,6 +925,9 @@ function Thread({
   conversationId,
   onContinue,
   canContinue,
+  onStop,
+  stopping,
+  models,
 }: {
   wording: ChatWording
   /** Changes when the open session changes: the view re-sticks to the bottom. */
@@ -830,6 +936,10 @@ function Thread({
   /** R01: sends the Continue prompt. */
   onContinue: () => void
   canContinue: boolean
+  /** Cohort progress strip's Stop: the same handler the composer uses. */
+  onStop?: () => void
+  stopping?: boolean
+  models: ModelInfo[]
   messages: ChatMessage[]
   loading: boolean
   /** A failed fetch of the conversation. An empty thread and an unreachable one
@@ -838,6 +948,7 @@ function Thread({
   live: { runId: string; stream: ReturnType<typeof useRunStream> } | null
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const canOpenDocuments = useCanOpen()('/documents')
   const liveTextLength = live?.stream.text.length ?? 0
   const liveItemCount = live?.stream.items.length ?? 0
@@ -866,6 +977,21 @@ function Thread({
     stickRef.current = true
     setShowJump(false)
   }, [sessionKey])
+  // Content that grows after it was added (result chips, checks, saved-file
+  // chips arriving on a refetch, iframes and tables laying out) fires no scroll
+  // event and changes none of the deps below: re-pin on any size change while
+  // the reader is still stuck to the bottom. Scrolling up un-sticks (onScroll).
+  useEffect(() => {
+    const el = scrollRef.current
+    const content = contentRef.current
+    if (!el || !content || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (stickRef.current) el.scrollTop = el.scrollHeight
+    })
+    observer.observe(content)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
   const lastRole = messages[messages.length - 1]?.role
   useEffect(() => {
     // The member's own just-sent message always brings them to the bottom.
@@ -875,7 +1001,9 @@ function Thread({
     if (stickRef.current) el.scrollTop = el.scrollHeight
     else setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight > FOLLOW_THRESHOLD_PX)
   }, [messages.length, lastRole, liveTextLength, liveItemCount, loading])
-  const lastAssistantIndex = messages.reduce((acc, m, i) => (m.role === 'assistant' ? i : acc), -1)
+  // A continued reply is shown as ONE turn; its "Continue" prompts are hidden.
+  const items = threadItems(messages)
+  const lastAssistantItem = items.reduce((acc, it, i) => (it.kind === 'assistant' ? i : acc), -1)
 
   // The persisted assistant message for `live.runId` can land (and start
   // rendering its own completed-turn chip) a render or two before the
@@ -887,7 +1015,7 @@ function Thread({
   return (
     <div className="chat-scroll-wrap">
     <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
-      <div className="chat-column chat-messages">
+      <div className="chat-column chat-messages" ref={contentRef}>
         {loading && (
           <div className="empty pulse" style={{ padding: '24px 0' }}>
             {wording.loading}
@@ -899,14 +1027,14 @@ function Thread({
           </div>
         )}
 
-        {messages.map((m, i) =>
-          m.role === 'user' ? (
-            <div key={i} className="chat-turn user">
+        {items.map((item, itemNo) =>
+          item.kind === 'user' ? (
+            <div key={item.index} className="chat-turn user">
               <div className="chat-bubble-user">
-                {m.content}
-                {m.attachments && m.attachments.length > 0 && (
+                {item.message.content}
+                {item.message.attachments && item.message.attachments.length > 0 && (
                   <div className="chat-bubble-attachments">
-                    {m.attachments.map((a: ChatAttachment) =>
+                    {item.message.attachments.map((a: ChatAttachment) =>
                       canOpenDocuments ? (
                         <Link
                           key={a.id}
@@ -937,17 +1065,19 @@ function Thread({
             </div>
           ) : (
             <AssistantTurn
-              key={i}
-              message={m}
+              key={item.index}
+              turn={item}
               conversationId={conversationId}
-              messageIndex={i}
-              onContinue={i === lastAssistantIndex && !live ? onContinue : undefined}
+              onContinue={itemNo === lastAssistantItem && !live ? onContinue : undefined}
               canContinue={canContinue}
+              models={models}
             />
           ),
         )}
 
-        {live && !liveRunHasLanded && <LiveTurn runId={live.runId} stream={live.stream} />}
+        {live && !liveRunHasLanded && (
+          <LiveTurn runId={live.runId} stream={live.stream} onStop={onStop} stopping={stopping} />
+        )}
       </div>
     </div>
     {showJump && (
@@ -968,66 +1098,77 @@ function AssistantAvatar() {
 }
 
 function AssistantTurn({
-  message,
+  turn,
   conversationId,
-  messageIndex,
   onContinue,
   canContinue,
+  models,
 }: {
-  message: ChatMessage
+  models: ModelInfo[]
+  /** One reply: its first message and the continuation replies joined to it. */
+  turn: DisplayTurn
   conversationId: string | null
-  /** Index in `conversation.messages` (addresses the server HTML preview). */
-  messageIndex: number
   /** Set only on the latest assistant reply; shown when it was cut off. */
   onContinue?: () => void
   canContinue?: boolean
 }) {
   const navigate = useNavigate()
-  const activity = message.activity ?? []
-  // The compact chip only makes sense once the turn actually has a cost/carbon
-  // record — a message from before this accounting existed carries neither.
-  const hasFootprint = message.cost_usd !== undefined
-  const hasDelegation = !!message.run_id && activity.some((a) => DELEGATION_TOOLS.has(a.tool))
+  const cohort = useEdition() === 'cohort'
+  const { parts } = turn
+  const last = parts[parts.length - 1]
+  // One document for the whole reply, so a code block cut mid-fence renders
+  // whole. The server joins the same way when it previews or saves (and
+  // addresses the reply by its FIRST message's index).
+  const source = joinedContent(parts)
+  const saveable = conversationId ? saveableBlocks(source) : []
   return (
     <div className="chat-turn assistant">
       <AssistantAvatar />
       <div className="chat-assistant-body">
-        {activity.length > 0 && (
-          <div className="chat-pills">
-            {activity.map((a, i) => (
-              <button
-                key={i}
-                className="chat-pill done"
-                title={message.run_id ? 'View the run for this turn' : undefined}
-                onClick={() => message.run_id && navigate(`/runs/${message.run_id}`)}
-              >
-                <GearIcon /> {a.tool}
-                {a.summary && <span style={{ opacity: 0.65 }}> · {a.summary}</span>}
-              </button>
-            ))}
-          </div>
-        )}
-        {hasDelegation && <DelegatedWorkDisclosure runId={message.run_id!} />}
-        {/* Persisted activity only carries a summary today; the card renders
-            when an entry also carries the tool's result text. */}
-        <BatchCards
-          results={activity.map((a) => ({
-            tool: a.tool,
-            result: (a as { result?: unknown }).result,
-          }))}
-        />
+        {parts.map((message, p) => {
+          const activity = message.activity ?? []
+          const hasDelegation = !!message.run_id && activity.some((a) => DELEGATION_TOOLS.has(a.tool))
+          return (
+            <div key={p} className="chat-turn-part">
+              {activity.length > 0 && (
+                <div className="chat-pills">
+                  {activity.map((a, i) => (
+                    <button
+                      key={i}
+                      className="chat-pill done"
+                      title={message.run_id ? 'View the run for this turn' : undefined}
+                      onClick={() => message.run_id && navigate(`/runs/${message.run_id}`)}
+                    >
+                      <GearIcon /> {cohort ? toolLabel(a.tool) : a.tool}
+                      {a.summary && <span style={{ opacity: 0.65 }}> · {a.summary}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {hasDelegation && <DelegatedWorkDisclosure runId={message.run_id!} />}
+              {/* Persisted activity only carries a summary today; the card renders
+                  when an entry also carries the tool's result text. */}
+              <BatchCards
+                results={activity.map((a) => ({
+                  tool: a.tool,
+                  result: (a as { result?: unknown }).result,
+                }))}
+              />
+            </div>
+          )
+        })}
         {/* MarkdownDoc renders its own wrapper, so it *is* the prose element —
             nesting it inside another `.chat-prose.md` would leave the
             first-child/last-child margin rules pointing at the wrapper instead of
             at the first heading. */}
         <MarkdownDoc
-          source={message.content || '_(no output)_'}
+          source={source || '_(no output)_'}
           className="chat-prose md"
           conversationId={conversationId ?? undefined}
-          messageIndex={messageIndex}
-          runId={message.run_id}
+          messageIndex={turn.index}
+          runId={turn.message.run_id}
         />
-        {message.truncated && onContinue && (
+        {last.truncated && onContinue && (
           <div className="chat-cutoff" role="status">
             <span>This reply was cut off at the output limit.</span>
             <button type="button" onClick={onContinue} disabled={!canContinue}>
@@ -1035,42 +1176,110 @@ function AssistantTurn({
             </button>
           </div>
         )}
-        <TurnResults runId={message.run_id} activity={activity} />
+        {conversationId && saveable.length >= 2 && (
+          <SaveAll conversationId={conversationId} messageIndex={turn.index} blocks={saveable} />
+        )}
+        {/* Accounting stays honest: every part keeps its own cost/footprint line. */}
+        {parts.map((message, p) => {
+          const hasFootprint = message.cost_usd !== undefined
+          return (
+            <div key={p} className="chat-turn-part">
+              <TurnResults runId={message.run_id} activity={message.activity ?? []} />
 
-        {hasFootprint ? (
-          <details className="chat-footprint">
-            <summary>
-              <ChevronIcon />
-              {message.status && message.status !== 'completed' && (
-                <span className="err">{message.status}</span>
+              {hasFootprint && cohort ? (
+                <CohortReplyChips message={message} models={models} />
+              ) : hasFootprint ? (
+                <details className="chat-footprint">
+                  <summary>
+                    <ChevronIcon />
+                    {message.status && message.status !== 'completed' && (
+                      <span className="err">{message.status}</span>
+                    )}
+                    <FootprintChipLine message={message} />
+                  </summary>
+                  <div className="chat-footprint-body">
+                    <FootprintDetail message={message} />
+                  </div>
+                </details>
+              ) : (
+                message.status &&
+                message.status !== 'completed' && (
+                  <div className="chat-turn-footer">
+                    <span className="err">{message.status}</span>
+                  </div>
+                )
               )}
-              <FootprintChipLine message={message} />
-            </summary>
-            <div className="chat-footprint-body">
-              <FootprintDetail message={message} />
-            </div>
-          </details>
-        ) : (
-          message.status &&
-          message.status !== 'completed' && (
-            <div className="chat-turn-footer">
-              <span className="err">{message.status}</span>
+
+              <SavedFileChips files={message.saved_files} />
+              <ChecksBar message={message} />
+
+              {message.run_id && !(cohort && hasFootprint) && (
+                <div className="chat-turn-footer">
+                  <Link to={`/runs/${message.run_id}`} className="chat-viewrun">
+                    view run
+                  </Link>
+                </div>
+              )}
             </div>
           )
-        )}
-
-        <SavedFileChips files={message.saved_files} />
-        <ChecksBar message={message} />
-
-        {message.run_id && (
-          <div className="chat-turn-footer">
-            <Link to={`/runs/${message.run_id}`} className="chat-viewrun">
-              view run
-            </Link>
-          </div>
-        )}
+        })}
       </div>
     </div>
+  )
+}
+
+/** Cohort reply footer: a few quiet chips (model, credits, CO₂e) and a Details
+ *  toggle that opens the full footprint. One row per part keeps a continued
+ *  reply's per-part cost honest. */
+function CohortReplyChips({ message, models }: { message: ChatMessage; models: ModelInfo[] }) {
+  const [open, setOpen] = useState(false)
+  const failed = message.status && message.status !== 'completed'
+  const co2eRange =
+    message.co2e_g_low !== null &&
+    message.co2e_g_low !== undefined &&
+    message.co2e_g_high !== null &&
+    message.co2e_g_high !== undefined
+      ? `Estimate, range ${formatGrams(message.co2e_g_low)} to ${formatGrams(message.co2e_g_high)} CO₂e`
+      : 'Estimate from token counts, never measured'
+  return (
+    <>
+      <div className="reply-chips">
+        {failed && <span className="reply-chip err">{message.status}</span>}
+        {message.model_used && (
+          <span className="reply-chip" title={message.model_used}>
+            {modelDisplayName(message.model_used, models)}
+          </span>
+        )}
+        <span className="reply-chip" title="Exact: per-token list prices are published.">
+          {formatCredits(message.cost_usd ?? 0)} credits
+        </span>
+        {message.co2e_g !== null && message.co2e_g !== undefined && (
+          <span className="reply-chip" title={co2eRange}>
+            {formatGrams(message.co2e_g)} CO₂e
+          </span>
+        )}
+        <button
+          type="button"
+          className="reply-chip"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          Details
+        </button>
+      </div>
+      {open && (
+        <div className="reply-details">
+          <FootprintDetail message={message} />
+          {message.run_id && (
+            <div className="chat-turn-footer">
+              <Link to={`/runs/${message.run_id}`} className="chat-viewrun">
+                view run
+              </Link>
+            </div>
+          )}
+        </div>
+      )}
+    </>
   )
 }
 
@@ -1181,8 +1390,19 @@ function FootprintDetail({ message }: { message: ChatMessage }) {
   )
 }
 
-function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof useRunStream> }) {
+function LiveTurn({
+  runId,
+  stream,
+  onStop,
+  stopping,
+}: {
+  runId: string
+  stream: ReturnType<typeof useRunStream>
+  onStop?: () => void
+  stopping?: boolean
+}) {
   const navigate = useNavigate()
+  const cohort = useEdition() === 'cohort'
   const toolCalls = stream.items.filter((i) => i.kind === 'tool_call')
   const finalizing = stream.done
   const usage = stream.usage
@@ -1193,7 +1413,10 @@ function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof 
     <div className="chat-turn assistant">
       <AssistantAvatar />
       <div className="chat-assistant-body">
-        {toolCalls.length > 0 && (
+        {cohort && (
+          <WorkStrip stream={stream} onStop={onStop} stopping={stopping} />
+        )}
+        {!cohort && toolCalls.length > 0 && (
           <div className="chat-pills">
             {toolCalls.map((tc, i) => (
               <button
@@ -1246,6 +1469,7 @@ function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof 
           </div>
         )}
         <div className="chat-turn-footer">
+          {(!cohort || reconnecting || disconnected) && (
           <span className={reconnecting || !disconnected ? 'pulse' : undefined}>
             {reconnecting
               ? 'reconnecting'
@@ -1255,22 +1479,72 @@ function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof 
                   ? 'finalizing'
                   : 'streaming'}
           </span>
-          {usage && (
+          )}
+          {!cohort && usage && (
             <span
               title={`cache ${formatTokens(usage.cache_read_tokens)} read / ${formatTokens(usage.cache_write_tokens)} write`}
             >
               {formatTokens(usage.input_tokens)} in / {formatTokens(usage.output_tokens)} out
             </span>
           )}
-          {usage && <span>{formatCost(usage.cost_usd)}</span>}
+          {!cohort && usage && <span>{formatCost(usage.cost_usd)}</span>}
           {/* Rendered unconditionally: the ticker holds its own width and shows
               em-dashes until the first usage frame, so the footer never reflows. */}
-          <LiveFootprint usage={usage} />
-          <Link to={`/runs/${runId}`} className="chat-viewrun">
-            view run
-          </Link>
+          {!cohort && <LiveFootprint usage={usage} />}
+          {!cohort && (
+            <Link to={`/runs/${runId}`} className="chat-viewrun">
+              view run
+            </Link>
+          )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/** Cohort progress strip while Tret works: one status line (step, credits so
+ *  far, Stop) and a plain-words steps line. No estimate of how many steps are
+ *  left, because there is no honest one. */
+function WorkStrip({
+  stream,
+  onStop,
+  stopping,
+}: {
+  stream: ReturnType<typeof useRunStream>
+  onStop?: () => void
+  stopping?: boolean
+}) {
+  const calls = stream.items.filter((i) => i.kind === 'tool_call')
+  const resultIds = new Set(stream.items.flatMap((i) => (i.kind === 'tool_result' ? [i.id] : [])))
+  const { segments, trimmed } = liveSteps(
+    calls.map((c) => ({ id: c.id, tool: c.tool, done: resultIds.has(c.id) })),
+  )
+  const cost = stream.usage?.cost_usd
+  return (
+    <div className="work-strip" role="status">
+      <div className="work-strip-line">
+        <span className="grow">
+          Working
+          {calls.length > 0 && <> · step {calls.length}</>}
+          {cost !== undefined && <> · {formatCredits(cost)} credits so far</>}
+        </span>
+        {onStop && (
+          <button type="button" className="work-strip-stop" onClick={onStop} disabled={stopping}>
+            {stopping ? 'Stopping…' : 'Stop'}
+          </button>
+        )}
+      </div>
+      {segments.length > 0 && (
+        <div className="work-strip-steps">
+          {trimmed && '… · '}
+          {segments.map((seg, i) => (
+            <span key={i}>
+              {i > 0 && ' · '}
+              {seg.done ? `✓ ${seg.text}` : <b>{seg.text}</b>}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -1554,7 +1828,7 @@ function Composer({
             <div className="chat-inputbar">
               {plusMenu}
               <span className="chat-inputbar-spacer" />
-              <ModelLabel lastModel={lastModel} policy={policy} />
+              <ModelLabel lastModel={lastModel} policy={policy} models={models} />
               <PriorityMenu objective={objective} onChange={onObjectiveChange} />
               {sendButtons}
             </div>

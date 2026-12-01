@@ -32,6 +32,8 @@
  */
 import { type ReactNode, useMemo } from 'react'
 
+import { DeliverableBlock } from '../chat/DeliverableBlock'
+import { isPlainFormat, saveableBlocks, saveFormat } from '../chat/deliverables'
 import { HtmlPreview, isFullHtmlDocument, previewUrl } from '../chat/HtmlPreview'
 
 // Ordered alternation, and the order is the precedence: a code span wins over
@@ -127,6 +129,8 @@ export interface HtmlContext {
   runId?: string | null
   /** 0-based index of this message in the conversation (server preview URL). */
   messageIndex?: number
+  /** Suggested file name per fence index (see `saveableBlocks`). */
+  names?: Map<number, string>
 }
 
 function serverUrlFor(ctx: HtmlContext, block: number): string | undefined {
@@ -139,6 +143,8 @@ function render(source: string, htmlCtx: HtmlContext = {}): ReactNode[] {
   // 0-based count of ```html/```htm fences in document order: the `block`
   // the server's preview endpoint addresses.
   let htmlBlock = 0
+  // 0-based count of ALL fences: the `fence` a save addresses on the server.
+  let fenceIndex = 0
   const lines = source.replace(/\r\n?/g, '\n').split('\n')
   const blocks: ReactNode[] = []
   let list: ListState | null = null
@@ -200,6 +206,8 @@ function render(source: string, htmlCtx: HtmlContext = {}): ReactNode[] {
         </pre>
       )
       const lang = fence[1].toLowerCase()
+      const fenceNo = fenceIndex++
+      const format = saveFormat(lang)
       if (lang === 'html' || lang === 'htm') {
         // R19: an HTML deliverable gets Preview / new tab / download / save.
         const n = htmlBlock++
@@ -211,10 +219,27 @@ function render(source: string, htmlCtx: HtmlContext = {}): ReactNode[] {
             runId={htmlCtx.runId}
             messageIndex={htmlCtx.messageIndex}
             block={n}
+            fence={fenceNo}
+            filename={htmlCtx.names?.get(fenceNo)}
             serverUrl={serverUrlFor(htmlCtx, n)}
           >
             {makePre()}
           </HtmlPreview>,
+        )
+      } else if (isPlainFormat(format)) {
+        // A markdown/csv/json/text block: Copy / Download / Save to folder.
+        blocks.push(
+          <DeliverableBlock
+            key={nextKey()}
+            text={body.join('\n')}
+            format={format}
+            filename={htmlCtx.names?.get(fenceNo) ?? `deliverable.${format.ext}`}
+            conversationId={htmlCtx.conversationId}
+            messageIndex={htmlCtx.messageIndex}
+            fence={fenceNo}
+          >
+            {makePre()}
+          </DeliverableBlock>,
         )
       } else {
         blocks.push(makePre(nextKey()))
@@ -362,7 +387,7 @@ export function MarkdownDoc({
 }: {
   source: string
   className?: string
-  /** Chat context, enabling "Save to folder" on HTML deliverables. */
+  /** Chat context, enabling "Save to folder" on file-like blocks (HTML, md, csv, json, text). */
   conversationId?: string
   runId?: string | null
   /** Index of this message in the conversation; with `conversationId` it
@@ -370,6 +395,7 @@ export function MarkdownDoc({
   messageIndex?: number
 }) {
   const blocks = useMemo(() => {
+    const names = new Map(saveableBlocks(source).map((b) => [b.fence, b.filename] as const))
     // A reply that is itself a whole HTML document: one deliverable.
     if (isFullHtmlDocument(source)) {
       return [
@@ -380,6 +406,8 @@ export function MarkdownDoc({
           runId={runId}
           messageIndex={messageIndex}
           block={0}
+          fence={0}
+          filename={names.get(0)}
           serverUrl={serverUrlFor({ conversationId, messageIndex }, 0)}
         >
           <pre className="md-pre">
@@ -388,7 +416,7 @@ export function MarkdownDoc({
         </HtmlPreview>,
       ]
     }
-    return render(source, { conversationId, runId, messageIndex })
+    return render(source, { conversationId, runId, messageIndex, names })
   }, [source, conversationId, runId, messageIndex])
   return <div className={className}>{blocks}</div>
 }

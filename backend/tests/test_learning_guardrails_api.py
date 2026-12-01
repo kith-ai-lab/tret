@@ -223,6 +223,31 @@ def test_web_research_item_not_adjustable_when_operator_disallows():
     assert resolve_guardrails(Settings(egress_research="off"), {"guardrails": {"web_research": True}}).web_research is False
 
 
+def test_catalog_text_is_plain_in_cohort_and_unchanged_in_standard():
+    s = Settings()
+    std = {i["id"]: i for i in build_catalog(s, {"edition": "standard"})["items"]}
+    coh_cat = build_catalog(s, {"edition": "cohort"})
+    coh = {i["id"]: i for i in coh_cat["items"]}
+    assert std["repair_attempts"]["title"] == "Rewrites allowed"
+    assert std["spend_cap_usd"]["title"] == "Spend cap per run (USD)"
+    assert std["max_subagents"]["title"] == "Subagents per call"
+    assert std["numbers_from_lookups_or_methods"]["title"] == "Numbers come from lookups or vetted methods"
+    assert coh["repair_attempts"]["title"] == "Fix attempts"
+    assert coh["spend_cap_usd"]["title"].startswith("Limit per task")
+    assert coh["max_subagents"]["title"] == "Helpers at once"
+    assert coh["numbers_from_lookups_or_methods"]["title"] == (
+        "Numbers always trace to a file, a calculation or a web page"
+    )
+    assert coh["autosave"]["title"] == "Save files automatically"
+    # No technical vocabulary survives in what a cohort member reads.
+    jargon = ("vetted", "harness", "subagent", "operator", "repair", "provenance", "allowlist", "sandbox")
+    for item in coh.values():
+        text = f"{item['title']} {item['description']} {item['state']}".lower()
+        assert not any(j in text for j in jargon), (item["id"], text)
+    for tier in coh_cat["tiers"]:
+        assert "operator" not in f"{tier['title']} {tier['description']}".lower()
+
+
 def test_aggregate_overhead_prorates_and_handles_zero_tokens():
     rows = [
         {"guardrails": {"overhead": {"repair_turns": 1, "repair_input_tokens": 100, "repair_output_tokens": 100}},

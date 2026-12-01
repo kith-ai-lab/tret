@@ -15,6 +15,7 @@ import { Deliverables } from './views/Deliverables'
 import { Documents } from './views/Documents'
 import { Emissions } from './views/Emissions'
 import { Evaluation } from './views/Evaluation'
+import { Footprint } from './views/Footprint'
 import { Harnesses } from './views/Harnesses'
 import { InviteAccept } from './views/InviteAccept'
 import { MarketplaceReview } from './views/MarketplaceReview'
@@ -52,6 +53,8 @@ export function AppRoutes() {
       <Route path="/collections/:id" element={<CollectionRedirect />} />
       <Route path="/analytics" element={<Analytics />} />
       <Route path="/emissions" element={<Emissions />} />
+      {/* Cohort-only: hidden (bounces home) in standard, see edition.ts. */}
+      <Route path="/footprint" element={<Footprint />} />
       <Route path="/deliverables" element={<Deliverables />} />
       <Route path="/documents" element={<Documents />} />
       <Route path="/packs" element={<Packs />} />

@@ -1,10 +1,22 @@
 /** What was checked on an assistant reply, and the result (Learning round R26),
  *  plus the saved-file chips (R24). Replaces the old footer lines. Each badge
  *  says what was checked; clicking it expands the details. */
-import { type ReactNode, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 
+import { getAcceptedStates, setAccepted } from '../../api/acceptedFiles'
 import type { ChatMessage, ChatSavedFile, GroundingDetail } from '../../api/client'
+import { type Edition, useEdition } from '../../edition'
+import {
+  CHECK_WORDS,
+  calculationsDetail,
+  hideNumbers,
+  isCohort,
+  numbersNeedSource,
+  numbersNeedSourceDetail,
+  pageProblems,
+  showNumbers,
+} from '../shared/plainWords'
 import './chat-thread.css'
 
 export type CheckTone = 'ok' | 'warn' | 'bad' | 'muted'
@@ -31,9 +43,53 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }
 
-/** The badges for one message, in display order. Pure: tested directly. */
-export function buildChecks(message: ChatMessage): CheckBadge[] {
+/** Cohort wording of the unsupported-numbers panel: the explanation first,
+ *  the list behind a toggle. */
+function UnsupportedNumbers({ count, details, values }: { count: number; details: GroundingDetail[]; values: string[] }) {
+  const [shown, setShown] = useState(false)
+  const first = details[0]
+  return (
+    <>
+      <p className="check-detail-text">
+        {numbersNeedSourceDetail(count, first ? { value: first.value, line: first.line } : undefined)}
+      </p>
+      {(details.length > 0 || values.length > 0) && (
+        <>
+          <button
+            type="button"
+            className="check-detail-toggle"
+            aria-expanded={shown}
+            onClick={() => setShown(!shown)}
+          >
+            {shown ? hideNumbers(count) : showNumbers(count)}
+          </button>
+          {shown && (
+            <ul>
+              {details.length > 0
+                ? details.map((d, i) => (
+                    <li key={i}>
+                      <code>{d.value}</code> (line {d.line})
+                      {d.context && <> — “{d.context}”</>}
+                    </li>
+                  ))
+                : values.map((v, i) => (
+                    <li key={i}>
+                      <code>{v}</code>
+                    </li>
+                  ))}
+            </ul>
+          )}
+        </>
+      )}
+    </>
+  )
+}
+
+/** The badges for one message, in display order. Pure: tested directly.
+ *  `edition` picks the wording; anything but 'cohort' keeps today's text. */
+export function buildChecks(message: ChatMessage, edition: Edition = 'standard'): CheckBadge[] {
   const badges: CheckBadge[] = []
+  const plain = isCohort(edition)
   const g = message.grounding
   const guard = message.guardrails
 
@@ -42,16 +98,20 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
     if (g.status === 'off') {
       badges.push({
         key: 'numbers',
-        label: 'Number check: off',
+        label: plain ? CHECK_WORDS.numbersOff.label : 'Number check: off',
         tone: 'muted',
-        detail: 'The number check was turned off in Settings → Guardrails, so figures in this reply were not checked against retrieved data.',
+        detail: plain
+          ? CHECK_WORDS.numbersOff.detail
+          : 'The number check was turned off in Settings → Guardrails, so figures in this reply were not checked against retrieved data.',
       })
     } else if (g.status === 'skipped' || !g.checked) {
       badges.push({
         key: 'numbers',
-        label: 'Number check: skipped (nothing retrieved)',
+        label: plain ? CHECK_WORDS.numbersSkipped.label : 'Number check: skipped (nothing retrieved)',
         tone: 'muted',
-        detail: 'No data was retrieved in this turn, so there was nothing to check figures against.',
+        detail: plain
+          ? CHECK_WORDS.numbersSkipped.detail
+          : 'No data was retrieved in this turn, so there was nothing to check figures against.',
       })
     } else if (g.status === 'unresolved') {
       const details = g.unsupported_detail ?? []
@@ -59,9 +119,13 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
       const count = details.length || g.unsupported.length
       badges.push({
         key: 'numbers',
-        label: `Number check: ${count} unverified${first ? ` (${describeUnsupported(first)})` : ''}`,
+        label: plain
+          ? numbersNeedSource(count)
+          : `Number check: ${count} unverified${first ? ` (${describeUnsupported(first)})` : ''}`,
         tone: 'bad',
-        detail: (
+        detail: plain ? (
+          <UnsupportedNumbers count={count} details={details} values={g.unsupported} />
+        ) : (
           <>
             These figures were not found in any retrieved data:
             <ul>
@@ -84,18 +148,24 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
     } else if (g.status === 'repaired') {
       badges.push({
         key: 'numbers',
-        label: 'Number check: rewritten once',
+        label: plain ? CHECK_WORDS.numbersFixed.label : 'Number check: rewritten once',
         tone: 'warn',
-        detail: `An earlier draft cited figures that were not retrieved; the reply was rewritten (${plural(g.attempts, 'attempt')}).${
+        detail: `${
+          plain
+            ? 'An earlier draft used numbers Tret could not source, so it rewrote the reply'
+            : 'An earlier draft cited figures that were not retrieved; the reply was rewritten'
+        } (${plural(g.attempts, 'attempt')}).${
           g.first_unsupported && g.first_unsupported.length > 0 ? ` Removed: ${g.first_unsupported.join(', ')}.` : ''
         }`,
       })
     } else {
       badges.push({
         key: 'numbers',
-        label: 'Number check: clean',
+        label: plain ? CHECK_WORDS.numbersClean.label : 'Number check: clean',
         tone: 'ok',
-        detail: 'Every figure in the reply was found in retrieved data or a method result.',
+        detail: plain
+          ? CHECK_WORDS.numbersClean.detail
+          : 'Every figure in the reply was found in retrieved data or a method result.',
       })
     }
   }
@@ -105,16 +175,31 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
   if (html && html.status !== 'skipped') {
     const issues = html.issues ?? []
     if (html.status === 'ok') {
-      badges.push({ key: 'html', label: 'HTML check: ok', tone: 'ok', detail: `${plural(html.blocks ?? 1, 'HTML block')} checked.` })
+      badges.push({
+        key: 'html',
+        label: plain ? CHECK_WORDS.pageOk.label : 'HTML check: ok',
+        tone: 'ok',
+        detail: plain ? CHECK_WORDS.pageOk.detail : `${plural(html.blocks ?? 1, 'HTML block')} checked.`,
+      })
     } else {
       const fixed = !!html.repaired
       badges.push({
         key: 'html',
-        label: fixed ? `HTML check: ${plural(issues.length, 'issue')} fixed` : `HTML check: ${plural(issues.length, 'issue')}`,
+        label: plain
+          ? pageProblems(issues.length, fixed)
+          : fixed
+            ? `HTML check: ${plural(issues.length, 'issue')} fixed`
+            : `HTML check: ${plural(issues.length, 'issue')}`,
         tone: fixed ? 'warn' : 'bad',
         detail: (
           <>
-            {fixed ? 'Found and corrected by a repair pass:' : 'Left in the file:'}
+            {fixed
+              ? plain
+                ? 'Tret found these and fixed them:'
+                : 'Found and corrected by a repair pass:'
+              : plain
+                ? 'Still in the file:'
+                : 'Left in the file:'}
             <ul>
               {issues.map((it, i) => (
                 <li key={i}>
@@ -133,24 +218,33 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
     const limit = guard?.truncated?.max_output_tokens
     badges.push({
       key: 'cutoff',
-      label: 'Cut off at the output limit',
+      label: plain ? CHECK_WORDS.cutoff.label : 'Cut off at the output limit',
       tone: 'bad',
-      detail: `The model hit its output limit${limit ? ` (${limit.toLocaleString()} tokens)` : ''} before finishing. Use Continue to ask for the rest.`,
+      detail: plain
+        ? `The reply hit its length limit${limit ? ` (${limit.toLocaleString()} tokens)` : ''} before it finished. Select Continue to ask for the rest.`
+        : `The model hit its output limit${limit ? ` (${limit.toLocaleString()} tokens)` : ''} before finishing. Use Continue to ask for the rest.`,
     })
   }
   if (message.stop_reason === 'out_of_steps') {
     badges.push({
       key: 'steps',
-      label: 'Ran out of steps',
+      label: plain ? CHECK_WORDS.steps.label : 'Ran out of steps',
       tone: 'warn',
-      detail: 'The run reached its step limit. Partial results were kept.',
+      detail: plain ? CHECK_WORDS.steps.detail : 'The run reached its step limit. Partial results were kept.',
     })
   }
   if (message.stop_reason === 'degenerate_output' || guard?.degenerate) {
     const d = guard?.degenerate
     badges.push({
       key: 'degenerate',
-      label: message.stop_reason === 'degenerate_output' ? 'Garbled output — run stopped' : 'Garbled output — retried',
+      label:
+        message.stop_reason === 'degenerate_output'
+          ? plain
+            ? CHECK_WORDS.garbledStopped
+            : 'Garbled output — run stopped'
+          : plain
+            ? CHECK_WORDS.garbledRetried
+            : 'Garbled output — retried',
       tone: message.stop_reason === 'degenerate_output' ? 'bad' : 'warn',
       detail: d
         ? `The model started repeating “${d.pattern}” (${d.count}×)${d.retried_on ? `; the turn was retried on ${d.retried_on}` : ''}.`
@@ -164,11 +258,15 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
   if (unvettedRuns.length > 0 || unvettedFigures.length > 0) {
     badges.push({
       key: 'unvetted',
-      label: `Unvetted calculation (${unvettedRuns.length || unvettedFigures.length})`,
+      label: plain
+        ? CHECK_WORDS.calculations.label
+        : `Unvetted calculation (${unvettedRuns.length || unvettedFigures.length})`,
       tone: 'warn',
       detail: (
         <>
-          Computed by model-written code, not a vetted method. Treat these figures as unvetted.
+          {plain
+            ? calculationsDetail(unvettedRuns.length || unvettedFigures.length)
+            : 'Computed by model-written code, not a vetted method. Treat these figures as unvetted.'}
           {unvettedRuns.length > 0 && (
             <ul>
               {unvettedRuns.map((r) => (
@@ -177,7 +275,7 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
                   {message.run_id && (
                     <>
                       {' '}
-                      · <Link to={`/runs/${message.run_id}`}>view run</Link>
+                      · <Link to={`/runs/${message.run_id}`}>{plain ? CHECK_WORDS.calculations.link : 'view run'}</Link>
                     </>
                   )}
                 </li>
@@ -186,7 +284,7 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
           )}
           {unvettedFigures.length > 0 && (
             <div>
-              Figures: {unvettedFigures.map((v, i) => (
+              {plain ? 'Numbers' : 'Figures'}: {unvettedFigures.map((v, i) => (
                 <code key={i}>{i > 0 ? `, ${v}` : v}</code>
               ))}
             </div>
@@ -240,7 +338,8 @@ export function buildChecks(message: ChatMessage): CheckBadge[] {
 
 export function ChecksBar({ message }: { message: ChatMessage }) {
   const [open, setOpen] = useState<string | null>(null)
-  const badges = buildChecks(message)
+  const edition = useEdition()
+  const badges = buildChecks(message, edition)
   if (badges.length === 0) return null
   const expanded = badges.find((b) => b.key === open)
   return (
@@ -253,7 +352,7 @@ export function ChecksBar({ message }: { message: ChatMessage }) {
             className={`check-badge ${b.tone}`}
             aria-expanded={open === b.key}
             onClick={() => setOpen(open === b.key ? null : b.key)}
-            title="Click for details"
+            title={isCohort(edition) ? 'Select to see what this means' : 'Click for details'}
           >
             {b.label}
           </button>
@@ -265,7 +364,41 @@ export function ChecksBar({ message }: { message: ChatMessage }) {
 }
 
 /** "Saved week3.html to tret/ · audit" chips under the reply (R24). */
+const USE_AS_SOURCE_TIP =
+  'Tret will count the numbers in this file as evidence in later sessions. Only do this for files you have checked.'
+
 export function SavedFileChips({ files }: { files: ChatSavedFile[] | undefined }) {
+  // Which saved files a member accepted as a source (the server holds the state).
+  const [accepted, setAcceptedState] = useState<Record<string, boolean>>({})
+  const [busy, setBusy] = useState<string | null>(null)
+  const savedIds = (files ?? [])
+    .filter((f) => f.status !== 'failed' && f.status !== 'pending_approval' && f.status !== 'rejected')
+    .map((f) => f.finding_id)
+  const idsKey = savedIds.join(',')
+  useEffect(() => {
+    if (!idsKey) return
+    let live = true
+    getAcceptedStates(idsKey.split(','))
+      .then((states) => {
+        if (live) setAcceptedState(Object.fromEntries(Object.values(states).map((s) => [s.finding_id, s.accepted])))
+      })
+      .catch(() => undefined) // the toggle just shows "Use as a source"
+    return () => {
+      live = false
+    }
+  }, [idsKey])
+  const toggle = async (id: string) => {
+    const next = !accepted[id]
+    setBusy(id)
+    try {
+      const state = await setAccepted(id, next)
+      setAcceptedState((prev) => ({ ...prev, [id]: state.accepted }))
+    } catch {
+      /* leave the toggle as it was */
+    } finally {
+      setBusy(null)
+    }
+  }
   if (!files || files.length === 0) return null
   return (
     <div className="saved-files">
@@ -309,6 +442,17 @@ export function SavedFileChips({ files }: { files: ChatSavedFile[] | undefined }
                     )}
                   </>
                 )}
+                {' · '}
+                <button
+                  type="button"
+                  className="link-button saved-file-toggle"
+                  title={USE_AS_SOURCE_TIP}
+                  aria-pressed={!!accepted[f.finding_id]}
+                  disabled={busy === f.finding_id}
+                  onClick={() => void toggle(f.finding_id)}
+                >
+                  {accepted[f.finding_id] ? '✓ Used as a source' : 'Use as a source'}
+                </button>
               </>
             )}
           </span>

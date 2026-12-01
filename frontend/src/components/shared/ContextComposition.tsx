@@ -18,7 +18,7 @@ const KIND_COLORS: Record<string, string> = {
 
 const FALLBACK_COLOR = 'var(--gray)'
 
-export function ContextComposition({ composition }: { composition: Composition }) {
+export function ContextComposition({ composition, title }: { composition: Composition; title?: string }) {
   const total = composition.total_est_tokens
   const kinds = Object.entries(composition.by_kind).sort((a, b) => b[1] - a[1])
   const pct = (tokens: number) => (total > 0 ? (100 * tokens) / total : 0)
@@ -26,7 +26,7 @@ export function ContextComposition({ composition }: { composition: Composition }
   return (
     <div className="panel">
       <div className="row" style={{ marginBottom: 10 }}>
-        <div className="mono-label">Context composition</div>
+        <div className="mono-label">{title ?? 'Context composition'}</div>
         <span style={{ flex: 1 }} />
         <div className="mono-label" title={`Token estimator: ${composition.estimator}`}>
           {formatTokens(total)} est. tokens · {composition.estimator}

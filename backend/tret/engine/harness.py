@@ -42,6 +42,7 @@ from tret.engine.compaction import budget as context_budget
 from tret.engine.context import (
     TOKEN_ESTIMATOR,
     assemble_context,
+    runtime_block,
     block_for,
     build_user_message,
     composition_report,
@@ -144,6 +145,9 @@ from tret.engine.grounding import (
 )
 from tret.services.edition import resolve_edition
 from tret.services.guardrails import resolve_guardrails, snapshot as guardrails_snapshot
+
+# Not offered in the cohort edition (datasets and vetted methods are turned off there).
+COHORT_WITHHELD_TOOLS = frozenset({"lookup_dataset", "run_method"})
 
 log = logging.getLogger("tret.harness")
 
@@ -1730,8 +1734,12 @@ class HarnessEngine:
 
         # ── tools ────────────────────────────────────────────────────────────
         builtins = get_builtin_tools()
-        enabled_names = list(task.get("tools") or harness.tool_names or [])
-        if run.task_type == "freeform" and not enabled_names:
+        # `_no_tools` (set by chat's "continue" turn) means none at all: it is
+        # honoured here and again just before the specs are built, since the
+        # lesson block between the two adds tools.
+        no_tools = bool(run.task_input.get("_no_tools"))
+        enabled_names = [] if no_tools else list(task.get("tools") or harness.tool_names or [])
+        if run.task_type == "freeform" and not enabled_names and not no_tools:
             enabled_names = [
                 "read_document",
                 "search_documents",
@@ -1832,6 +1840,14 @@ class HarnessEngine:
             edition_withheld += [n for n in enabled_names if n == "run_analysis"]
         if not cohort:
             edition_withheld += [n for n in enabled_names if n == "import_table"]
+        else:
+            # The cohort works from the member's files and the web: datasets and
+            # vetted methods only cost it steps (also applies to helper runs).
+            edition_withheld += [n for n in enabled_names if n in COHORT_WITHHELD_TOOLS]
+            # import_table's datasets are read only by run_analysis (lookup_dataset
+            # and run_method are withheld), so without that lane it is dead weight.
+            if not get_settings().unvetted_analysis:
+                edition_withheld += [n for n in enabled_names if n == "import_table"]
         if member_withheld or edition_withheld:
             enabled_names = [
                 n for n in enabled_names if n not in member_withheld and n not in edition_withheld
@@ -1972,6 +1988,8 @@ class HarnessEngine:
             enabled_names = _subagent_tool_names(
                 enabled_names, run.task_input, delegated=run.parent_run_id is not None
             )
+        if no_tools:
+            enabled_names = []
         tool_specs = [builtins[n] for n in enabled_names]
 
         # ── context, accounted ───────────────────────────────────────────────
@@ -2086,6 +2104,21 @@ class HarnessEngine:
         run.status = "running"
         run.started_at = _utcnow()
         run.doctrine_sha = pack.doctrine_sha if pack else None
+        # Chat replies are told which model produced them. Added after routing
+        # (the model is unknown before), accounted like any other block, and
+        # re-rendered by `_runtime_system` on every mid-run model switch.
+        base_system = system
+        is_chat_run = run.task_type == "chat"
+        model_pinned = bool((run.task_input or {}).get("_model_override"))
+
+        def _runtime_system(model_id: str) -> str:
+            if not is_chat_run:
+                return base_system
+            return f"{base_system}\n\n{runtime_block(model_id, pinned=model_pinned).text}"
+
+        if is_chat_run:
+            system = _runtime_system(run.model_used)
+            composition = composition_report([*accounted, runtime_block(run.model_used, pinned=model_pinned)])
         run.context_composition = composition
         # R25: what was on for this run, written at the start so a run that
         # dies mid-loop still carries its settings. The loop keeps `guardrails_rec`
@@ -2513,6 +2546,7 @@ class HarnessEngine:
             # ceiling. R10: watch the text as it streams for a degenerate loop.
             call_max_tokens = _effective_max_output(max_output_tokens, model_info)
             detector = DegenerateDetector()
+            cancelled_in_stream = False
             try:
                 stream_iter = provider.stream(
                     model=model_info.wire_id,
@@ -2546,6 +2580,11 @@ class HarnessEngine:
                     provider_ignore=provider_ignore,
                 )
                 async for event in stream_iter:
+                    # Stop pressed: abandon the stream now rather than reading
+                    # it out to max_tokens; handled right after this try block.
+                    if self._is_cancelled(run.id):
+                        cancelled_in_stream = True
+                        break
                     if isinstance(event, TextDelta):
                         assistant_text.append(event.text)
                         await self.bus.publish(run.id, RunEvent("text_delta", {"text": event.text}))
@@ -2555,7 +2594,7 @@ class HarnessEngine:
                         tool_calls.append(event.tool_call)
                     elif isinstance(event, TurnComplete):
                         turn = event
-                if detector.hit is not None:
+                if detector.hit is not None or cancelled_in_stream:
                     await _close_stream(stream_iter)
             except ProviderError as e:
                 # A stale provider_ignore — this decision's own poor-endpoint
@@ -2628,6 +2667,9 @@ class HarnessEngine:
                             provider_ignore=None,
                         )
                         async for event in stream_iter:
+                            if self._is_cancelled(run.id):
+                                cancelled_in_stream = True
+                                break
                             if isinstance(event, TextDelta):
                                 assistant_text.append(event.text)
                                 await self.bus.publish(
@@ -2639,7 +2681,7 @@ class HarnessEngine:
                                 tool_calls.append(event.tool_call)
                             elif isinstance(event, TurnComplete):
                                 turn = event
-                        if detector.hit is not None:
+                        if detector.hit is not None or cancelled_in_stream:
                             await _close_stream(stream_iter)
                     except ProviderError as retry_e:
                         e = retry_e
@@ -2744,6 +2786,62 @@ class HarnessEngine:
                     run.error = str(e)
                     break
 
+            if cancelled_in_stream:
+                # Same terminal status the top-of-loop check gives. What the
+                # provider already reported is booked (an estimate when the
+                # usage frame never arrived); tool calls that arrived are not
+                # executed and are kept as metadata so the transcript replays.
+                partial = "".join(assistant_text)
+                if turn is not None:
+                    c_usage, c_estimated = turn.usage, False
+                else:
+                    # Stop can land before the first text (a long reasoning
+                    # phase): the provider still charged the input, so book an
+                    # estimate even with zero output.
+                    c_msg = Msg(role="assistant", content=partial or None, tool_calls=tool_calls)
+                    c_input = estimate_wire_tokens(system, wire, tool_specs)
+                    c_carry = min(segment.last_reported_cache_read_tokens or 0, c_input)
+                    c_usage = Usage(
+                        input_tokens=c_input - c_carry,
+                        output_tokens=(
+                            estimate_message_tokens(c_msg) if (partial or tool_calls) else 0
+                        ),
+                        cache_read_tokens=c_carry,
+                    )
+                    c_estimated = True
+                if c_usage is not None:
+                    self._book_usage(
+                        run=run,
+                        total_usage=total_usage,
+                        segment=segment,
+                        segments=segments,
+                        model_info=model_info,
+                        usage=c_usage,
+                        iteration=iteration,
+                        emissions=emissions,
+                        estimated=c_estimated,
+                        served_by=turn.served_by if turn is not None else None,
+                        inference_geo=turn.inference_geo if turn is not None else None,
+                        usage_status="reported" if turn is not None else "estimated",
+                        started_at=call_started_at,
+                        ended_at=_utcnow(),
+                    )
+                if partial:
+                    messages.append(
+                        Msg(
+                            role="assistant",
+                            content=partial,
+                            meta={
+                                "iteration": iteration,
+                                "partial": True,
+                                "cancelled": True,
+                                "unexecuted_tool_calls": [tc.name for tc in tool_calls],
+                            },
+                        )
+                    )
+                run.status = "cancelled"
+                break
+
             degenerate_hit = detector.hit or detector.finish()
             if degenerate_hit is not None:
                 # R10: the turn is void. Book what it cost (estimated when the
@@ -2838,6 +2936,7 @@ class HarnessEngine:
                         adaptive.context_headroom,
                     )
                     ctx.model_used = model_info.id
+                    system = _runtime_system(model_info.id)
                     messages = normalize_for_provider(messages, model_info.provider)
                     compaction_exhausted = False
                     compact_before_next_turn = True
@@ -3208,6 +3307,33 @@ class HarnessEngine:
             for tc in tool_calls:
                 spec = self._spec_for(tool_specs, tc.name)
                 findings_before = len(ctx.findings_created)
+                if self._is_cancelled(run.id):
+                    # Stop pressed mid-turn: later calls do not run. Each still
+                    # gets a result so the transcript replays; the status is set
+                    # right after this loop.
+                    messages.append(
+                        Msg(
+                            role="tool",
+                            content="Not run: the run was cancelled.",
+                            tool_call_id=tc.id,
+                            meta={"error": True, "iteration": iteration, "cancelled": True},
+                        )
+                    )
+                    # Same event a failed call publishes, so the live pill stops.
+                    await self.bus.publish(
+                        run.id,
+                        RunEvent(
+                            "tool_result",
+                            {
+                                "tool": tc.name,
+                                "id": tc.id,
+                                "error": True,
+                                "skipped": True,
+                                "result": "Not run: the run was cancelled.",
+                            },
+                        ),
+                    )
+                    continue
                 if spec is None:
                     result_text, is_error = await _unknown_tool(tc.name)
                 elif turn_truncated and _is_truncated_call(tc):
@@ -3309,6 +3435,9 @@ class HarnessEngine:
                 )
             findings_total += len(ctx.findings_created)
             ctx.findings_created.clear()
+            if self._is_cancelled(run.id):
+                run.status = "cancelled"
+                break
 
             # Soft output budget: ask for the terminal action once, then let the
             # hard stop above deal with a model that keeps going anyway.
@@ -3465,6 +3594,7 @@ class HarnessEngine:
                     adaptive.context_headroom,
                 )
                 ctx.model_used = model_info.id
+                system = _runtime_system(model_info.id)
                 messages = normalize_for_provider(messages, model_info.provider)
                 # The cache is void from here: a different model has never seen
                 # this prefix, so the next turn re-pays full input price. The

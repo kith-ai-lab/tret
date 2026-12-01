@@ -18,14 +18,21 @@ import {
   type RunGuardrails,
   stopReasonLabel,
 } from '../../api/client'
+import { type Edition, useEdition } from '../../edition'
 import { formatCost, formatTokens, formatWh } from '../shared/format'
 import { QueryError } from '../shared/MonoTable'
+import { GUARDRAIL_WORDS, isCohort, stopReasonPlain } from '../shared/plainWords'
 
-function displayValue(item: GuardrailItem): string {
+function displayValue(item: GuardrailItem, edition: Edition = 'standard'): string {
   const v = item.value
+  const plain = isCohort(edition)
   if (typeof v === 'boolean') return v ? 'on' : 'off'
-  if (item.id === 'spend_cap_usd') return v == null ? 'no cap' : `$${Number(v).toFixed(2)}`
-  if (item.id === 'max_subagents') return v == null ? (item.bounds?.max == null ? 'no limit' : 'instance default') : String(v)
+  if (item.id === 'spend_cap_usd') return v == null ? (plain ? GUARDRAIL_WORDS.shown.noCap : 'no cap') : `$${Number(v).toFixed(2)}`
+  if (item.id === 'max_subagents') {
+    if (v != null) return String(v)
+    if (item.bounds?.max == null) return plain ? GUARDRAIL_WORDS.shown.noLimit : 'no limit'
+    return plain ? GUARDRAIL_WORDS.shown.serverDefault : 'instance default'
+  }
   if (v == null) return item.state || '—'
   if (Array.isArray(v)) return v.length ? v.join(', ') : 'none'
   return String(v)
@@ -48,11 +55,14 @@ function ItemControl({
   item,
   disabled,
   onChange,
+  edition = 'standard',
 }: {
   item: GuardrailItem
   disabled: boolean
   onChange: (value: unknown) => void
+  edition?: Edition
 }) {
+  const plain = isCohort(edition)
   const v = item.value
   const min = item.bounds?.min ?? 0
   const max = item.bounds?.max
@@ -110,7 +120,7 @@ function ItemControl({
             disabled={disabled}
             onChange={(e) => onChange(e.target.checked ? null : Math.min(1, max ?? 1))}
           />
-          <span className="mono-body">No cap</span>
+          <span className="mono-body">{plain ? 'Usual limit' : 'No cap'}</span>
         </label>
         {!noCap && (
           <NumberBox
@@ -138,16 +148,16 @@ function ItemControl({
         aria-label={item.title}
         style={{ width: 160 }}
       >
-        <option value="">Instance default</option>
+        <option value="">{plain ? GUARDRAIL_WORDS.defaultOption : 'Instance default'}</option>
         {opts.map((o) => (
           <option key={o} value={o}>
-            {o === '0' ? '0 (no delegation)' : o}
+            {o === '0' ? (plain ? GUARDRAIL_WORDS.noHelpers : '0 (no delegation)') : o}
           </option>
         ))}
       </select>
     )
   }
-  return <span className="mono-body">{displayValue(item)}</span>
+  return <span className="mono-body">{displayValue(item, edition)}</span>
 }
 
 function NumberBox({
@@ -204,11 +214,13 @@ export function GuardrailsView({
   canEdit,
   saving,
   onChange,
+  edition = 'standard',
 }: {
   data: GuardrailsResponse
   canEdit: boolean
   saving: boolean
   onChange: (id: string, value: unknown) => void
+  edition?: Edition
 }) {
   return (
     <>
@@ -251,10 +263,11 @@ export function GuardrailsView({
                         item={item}
                         disabled={saving}
                         onChange={(value) => onChange(item.id, value)}
+                        edition={edition}
                       />
                     ) : (
                       <span className="chip">
-                        {tier.id === 'locked' ? 'always on' : displayValue(item)}
+                        {tier.id === 'locked' ? 'always on' : displayValue(item, edition)}
                       </span>
                     )}
                   </div>
@@ -269,6 +282,7 @@ export function GuardrailsView({
 }
 
 export function GuardrailsPanel() {
+  const edition = useEdition()
   const meQuery = useQuery({ queryKey: ['me'], queryFn: api.me, staleTime: Infinity })
   const isAdmin = ['owner', 'admin'].includes(meQuery.data?.role ?? '')
   const queryClient = useQueryClient()
@@ -291,8 +305,9 @@ export function GuardrailsPanel() {
       </div>
       <div className="panel stack" style={{ gap: 18 }}>
         <div className="mono-body" style={{ color: 'var(--text-muted)' }}>
-          The checks Tret applies to its own work. Some can never be changed, some are yours to
-          tune for this workspace, and some are set by whoever runs the server.
+          {isCohort(edition)
+            ? GUARDRAIL_WORDS.intro
+            : 'The checks Tret applies to its own work. Some can never be changed, some are yours to tune for this workspace, and some are set by whoever runs the server.'}
           {!canEdit && ' Only a workspace admin can change them.'}
         </div>
         {query.isLoading ? (
@@ -305,6 +320,7 @@ export function GuardrailsPanel() {
             canEdit={canEdit}
             saving={mutation.isPending}
             onChange={(id, value) => mutation.mutate({ [id]: value })}
+            edition={edition}
           />
         ) : null}
         {error && !forbidden && (
@@ -331,7 +347,9 @@ export function RunGuardrailsBlock({
   guardrails: RunGuardrails | null | undefined
   stopReason: string | null | undefined
 }) {
-  const stop = stopReasonLabel(stopReason)
+  const edition = useEdition()
+  const plain = isCohort(edition)
+  const stop = plain ? stopReasonPlain(stopReason) : stopReasonLabel(stopReason)
   if (!guardrails && !stop) return null
   const member = (guardrails?.settings?.member ?? null) as Record<string, unknown> | null
   const operator = (guardrails?.settings?.operator ?? null) as Record<string, unknown> | null
@@ -339,20 +357,22 @@ export function RunGuardrailsBlock({
   const html = guardrails?.html_check
   const fmt = (v: unknown) =>
     typeof v === 'boolean' ? (v ? 'on' : 'off') : v == null ? 'none' : String(v)
-  const labels: Record<string, string> = {
-    number_check: 'Number check',
-    repair_attempts: 'Repair attempts',
-    html_check: 'HTML check',
-    web_research: 'Web research',
-    spend_cap_usd: 'Spend cap (USD)',
-    max_subagents: 'Max subagents',
-  }
+  const labels: Record<string, string> = plain
+    ? GUARDRAIL_WORDS.runBlock.labels
+    : {
+        number_check: 'Number check',
+        repair_attempts: 'Repair attempts',
+        html_check: 'HTML check',
+        web_research: 'Web research',
+        spend_cap_usd: 'Spend cap (USD)',
+        max_subagents: 'Max subagents',
+      }
   return (
     <div className="panel stack" style={{ gap: 8 }} data-testid="run-guardrails">
-      <div className="mono-label">Guardrails on this run</div>
+      <div className="mono-label">{plain ? GUARDRAIL_WORDS.runBlock.title : 'Guardrails on this run'}</div>
       {stop && (
         <div className="mono-body">
-          Stopped early: <strong>{stop}</strong>
+          {plain ? GUARDRAIL_WORDS.runBlock.stopped : 'Stopped early'}: <strong>{stop}</strong>
           {guardrails?.truncated && ` (output limit ${guardrails.truncated.max_output_tokens} tokens on ${guardrails.truncated.model})`}
         </div>
       )}
@@ -368,13 +388,13 @@ export function RunGuardrailsBlock({
       )}
       {operator && (
         <div className="mono-body" style={{ color: 'var(--text-muted)' }}>
-          Server settings: {Object.entries(operator).map(([k, v]) => `${k.replace(/_/g, ' ')} ${fmt(v)}`).join(' · ')}
+          {plain ? GUARDRAIL_WORDS.runBlock.serverSettings : 'Server settings'}: {Object.entries(operator).map(([k, v]) => `${k.replace(/_/g, ' ')} ${fmt(v)}`).join(' · ')}
         </div>
       )}
       {html && html.status && (
         <div className="mono-body">
-          HTML check: {html.status}
-          {html.repaired ? ' (repaired once)' : ''}
+          {plain ? GUARDRAIL_WORDS.runBlock.page : 'HTML check'}: {html.status}
+          {html.repaired ? (plain ? ` ${GUARDRAIL_WORDS.runBlock.fixedOnce}` : ' (repaired once)') : ''}
           {html.issues && html.issues.length > 0 && (
             <ul style={{ margin: '4px 0 0 18px' }}>
               {html.issues.map((i, n) => (
@@ -388,13 +408,13 @@ export function RunGuardrailsBlock({
       )}
       {oh && (oh.repair_turns ?? 0) > 0 && (
         <div className="mono-body">
-          Repair overhead: {oh.repair_turns} {oh.repair_turns === 1 ? 'turn' : 'turns'},{' '}
+          {plain ? GUARDRAIL_WORDS.runBlock.fixOverhead : 'Repair overhead'}: {oh.repair_turns} {oh.repair_turns === 1 ? 'turn' : 'turns'},{' '}
           {formatTokens((oh.repair_input_tokens ?? 0) + (oh.repair_output_tokens ?? 0))} tokens
         </div>
       )}
       {guardrails?.degenerate && (
         <div className="mono-body" style={{ color: 'var(--amber)' }}>
-          Degenerate output detected on {guardrails.degenerate.model} ({guardrails.degenerate.count}×{' '}
+          {plain ? GUARDRAIL_WORDS.runBlock.stuck : 'Degenerate output detected'} on {guardrails.degenerate.model} ({guardrails.degenerate.count}×{' '}
           {guardrails.degenerate.pattern})
           {guardrails.degenerate.retried_on ? `; retried on ${guardrails.degenerate.retried_on}` : ''}
         </div>

@@ -20,8 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from tret.api.auth import current_user
+from tret.api.chat_files import autosave_reply
 from tret.api.connections import USE_ACTION, require_connections_gate
 from tret.api.workspace import WorkspaceContext, current_project, current_workspace, project_in_workspace
+from tret.config import get_settings
 from tret.db.engine import get_db, get_session_factory
 from tret.db.models import (
     AnalysisRun,
@@ -35,6 +37,7 @@ from tret.db.models import (
     Project,
     Run,
     User,
+    Workspace,
 )
 from tret.engine.harness import get_harness_engine
 from tret.engine.tools import DELEGATION_TOOLS
@@ -49,6 +52,7 @@ from tret.services.connections import (
 )
 from tret.services.emissions import emission_summary_fields, energy_wh_field
 from tret.services.emissions_v3_wiring import method_v3_of, public_routing
+from tret.services.edition import resolve_edition
 from tret.services.reconcile import NON_TERMINAL_STATUSES
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -72,6 +76,8 @@ def _conversation_out(c: Conversation, full: bool = False) -> dict:
         "message_count": len(c.messages or []),
         "updated_at": c.updated_at.isoformat() if c.updated_at else None,
         "folders": c.connected_folders or [],
+        # Who started it (the landing screen's default folders are the viewer's own).
+        "created_by": str(c.created_by) if c.created_by else None,
         # R20-R22: the session's group (null = ungrouped) and when it was
         # archived (null = live). Archive hides, never deletes.
         "group_id": str(c.group_id) if c.group_id else None,
@@ -108,6 +114,11 @@ async def _active_run_id(db: AsyncSession, conversation_id: uuid.UUID) -> str | 
         )
     ).scalar_one_or_none()
     return str(run_id) if run_id is not None else None
+
+
+async def _is_cohort_workspace(db: AsyncSession, workspace_id) -> bool:
+    ws = await db.get(Workspace, workspace_id)
+    return resolve_edition(ws.settings if ws else None, get_settings().edition) == "cohort"
 
 
 async def _capability_catalog(db: AsyncSession, workspace_id, project_id) -> str:
@@ -158,6 +169,11 @@ async def _capability_catalog(db: AsyncSession, workspace_id, project_id) -> str
                 )
     if len(lines) == 1:
         lines.append("(no specialist tasks installed)")
+
+    # The cohort edition withholds run_method and lookup_dataset, so it is not told
+    # about the methods and datasets they would reach.
+    if await _is_cohort_workspace(db, workspace_id):
+        return "\n".join(lines)
 
     all_packs = (
         await db.execute(select(Pack).where(Pack.workspace_id == workspace_id))
@@ -262,6 +278,18 @@ class SendMessageBody(BaseModel):
     # this turn. The turn's run becomes attached-only for document tools;
     # later turns sent without attachments are project-wide again.
     document_ids: list[uuid.UUID] = Field(default_factory=list)
+    # True when this turn only asks the model to carry on a reply that was cut
+    # off at the output limit: the run gets no tools and a short instruction,
+    # and both stored messages are marked `"continuation": true`.
+    continuation: bool = False
+
+
+CONTINUATION_INSTRUCTION = (
+    "[Your previous reply was cut off at the output limit. Continue exactly where it "
+    "stopped: no preamble, no repetition of what you already wrote, and no tool calls. "
+    "If it stopped inside a code block, continue inside that block without reopening "
+    "the fence.]"
+)
 
 
 def _validate_objective(objective: str | None) -> None:
@@ -281,6 +309,7 @@ def _run_task_input(
     capabilities: str,
     model_override: str | None,
     objective: str | None,
+    continuation: bool = False,
 ) -> dict:
     """The task_input for one chat turn's delegated run.
 
@@ -293,6 +322,10 @@ def _run_task_input(
         task_input["_model_override"] = model_override
     if objective:
         task_input["_objective"] = objective
+    if continuation:
+        task_input["message"] = f"{text}\n\n{CONTINUATION_INSTRUCTION}"
+        task_input["_no_tools"] = True
+        task_input["_continuation"] = True
     return task_input
 
 
@@ -368,11 +401,25 @@ async def create_conversation(
     if body.group_id is not None:
         group_id = (await _group_in_project(db, body.group_id, project.id)).id
     # Validated before the row exists, so a rejected folder creates nothing.
-    if body.folders is None and group_id is not None:
-        # R20: the stored entries were resolved server-side when first
-        # attached, so they are copied as-is; the harness re-checks the
-        # allowlist at run time.
-        folders = await _group_inherited_folders(db, group_id)
+    if body.folders is None:
+        # API clients that omit the field: inherit. The UI always sends the list.
+        if group_id is not None:
+            # R20: the stored entries were resolved server-side when first
+            # attached, so they are copied as-is; the harness re-checks the
+            # allowlist at run time.
+            folders = await _group_inherited_folders(db, group_id)
+            if not folders:
+                folders = await _user_recent_folders(db, project.id, user.id)
+        else:
+            # No group: start from this user's most recent session's folders.
+            folders = await _user_recent_folders(db, project.id, user.id)
+        if folders:
+            # Inherited folders pass the same gate an explicit list does; a
+            # refusal means a session without folders, not a failed request.
+            try:
+                await require_connections_gate(db, ctx.id, USE_ACTION)
+            except HTTPException:
+                folders = []
     else:
         folders = await _resolve_folders(db, ctx, body.folders) if body.folders else []
     conv = Conversation(
@@ -437,6 +484,27 @@ async def _group_inherited_folders(db: AsyncSession, group_id: uuid.UUID) -> lis
             select(Conversation.connected_folders)
             .where(Conversation.group_id == group_id, Conversation.archived_at.is_(None))
             .order_by(Conversation.updated_at.desc())
+        )
+    ).scalars().all()
+    for folders in rows:
+        if folders:
+            return list(folders)
+    return []
+
+
+async def _user_recent_folders(db: AsyncSession, project_id: uuid.UUID, user_id: uuid.UUID) -> list[dict]:
+    """The folders of this user's most recently updated non-archived session in
+    the project that has any; never another user's."""
+    rows = (
+        await db.execute(
+            select(Conversation.connected_folders)
+            .where(
+                Conversation.project_id == project_id,
+                Conversation.created_by == user_id,
+                Conversation.archived_at.is_(None),
+            )
+            .order_by(Conversation.updated_at.desc())
+            .limit(50)
         )
     ).scalars().all()
     for folders in rows:
@@ -697,6 +765,11 @@ def _saved_file(f: Finding) -> dict:
         "sha256": payload.get("content_sha256") or audit.get("sha256"),
         "audit_filename": audit.get("filename"),
         "audit_web_url": audit.get("web_url"),
+        # Autosave (cohort): saved without a click; `message`/`fence` say which
+        # block of which reply this is (first message of the reply, index among all fences).
+        "auto": bool(payload.get("auto")),
+        "message": payload.get("message"),
+        "fence": payload.get("fence"),
     }
 
 
@@ -815,7 +888,8 @@ async def send_message(
     # Every attached document must belong to this workspace (same join as
     # api/runs.py; documents carry no workspace_id of their own). Validated
     # before the 409 check / row lock so a rejected send writes nothing.
-    document_ids = list(dict.fromkeys(body.document_ids))
+    # A continuation carries no attachments: it only asks the model to carry on.
+    document_ids = [] if body.continuation else list(dict.fromkeys(body.document_ids))
     attached_docs: list[Document] = []
     if document_ids:
         found = (
@@ -875,6 +949,7 @@ async def send_message(
             await _capability_catalog(db, ctx.id, conv.project_id),
             body.model_override,
             body.objective,
+            body.continuation,
         ),
         created_by=user.id,
         document_ids=document_ids,
@@ -887,6 +962,8 @@ async def send_message(
 
     now = datetime.now(timezone.utc).isoformat()
     user_message: dict = {"role": "user", "content": text, "run_id": None, "ts": now}
+    if body.continuation:
+        user_message["continuation"] = True
     if attached_docs:
         # Display-only: stored on the message so the UI can show attachments
         # after reload; never re-sent on later turns.
@@ -1055,6 +1132,7 @@ def _assistant_message(run: Run) -> dict:
         "stop_reason": run.stop_reason,
         "truncated": run.stop_reason == "max_tokens",
         "guardrails": run.guardrails,
+        **({"continuation": True} if run.task_input.get("_continuation") else {}),
     }
 
 
@@ -1067,4 +1145,14 @@ async def _execute_and_record(run_id: uuid.UUID, conversation_id: uuid.UUID) -> 
         if run is None or conv is None:
             return
         conv.messages = [*(conv.messages or []), _assistant_message(run)]
+        last_message = len(conv.messages) - 1
         await db.commit()
+        project = await db.get(Project, conv.project_id)
+        cohort = project is not None and await _is_cohort_workspace(db, project.workspace_id)
+    if not cohort:
+        return
+    # Cohort autosave runs behind the turn: its completion events never wait for
+    # an upload, and `autosave_reply` never raises.
+    task = asyncio.create_task(autosave_reply(conversation_id, last_message))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)

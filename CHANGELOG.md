@@ -62,6 +62,38 @@ for what to check on an existing install.
 
 ### Added
 
+- **Cohort: web search in chat.** The cohort chat assistant gets `web_search` and `fetch_url`
+  (cohort workspaces only, added once per workspace so an admin can remove them). The deployment
+  egress switch and the `web_research` guardrail still decide whether they run. The standard
+  chat assistant still has no web tools.
+- **Save buttons on Markdown, CSV, JSON and text blocks** in chat replies (Copy, Download, Save to
+  folder), and **Save all** when a reply holds several files. `POST .../files` takes a `fence`
+  index for any fenced block; the extension and content type come from the fence language.
+- **Cohort Footprint page** (`/footprint`): credits, energy, carbon and water for the workspace,
+  by session, run and model, plus what each reply check found, in plain words. It replaces Runs,
+  Analytics and Emissions in the cohort nav (their pages stay reachable by URL). Backed by
+  `GET /api/footprint?days=`, workspace-scoped and capped.
+- **New sessions start with your last folders.** A new session outside a group (or in a group
+  with no folders) starts with the folders of your own most recent session. The start screen shows
+  them and you can remove them; they pass the same connections check as folders you pick.
+- **Cohort: accept a saved file as a source.** Files Tret saved are never evidence for the number
+  check, so a later report could not use figures from an earlier one. A workspace approver can now
+  mark a saved file "Use as a source" (`GET/POST/DELETE /api/accepted-files[/{finding_id}]`,
+  cohort only for changes, with an accept/un-accept history); its figures then count as evidence
+  in later sessions of that workspace.
+- **Cohort: autosave with versions.** Every file in a cohort reply is saved to the session folder
+  automatically as `<name>-vN` (never overwritten), through the same path as Save, when the sender
+  may save (approver role) and the session has a folder; at most 10 files per reply. Manual saves
+  in the cohort are versioned the same way. New member guardrail "Save files automatically" (on by
+  default in the cohort).
+- **Cohort chat screen:** a light progress line while Tret works ("Working · step N · credits so
+  far", Stop, the steps in plain words), plain tool names, a compact reply footer (model, credits,
+  CO₂e, Details) and a "Session summary" panel (credits and balance left, saving against a top
+  model, emissions, energy, water, context used, files saved and read).
+- **Chat runs know their model.** A short runtime note in the system prompt names the model
+  answering, updated if the engine switches model mid-run, and is recorded in the context
+  composition.
+
 - **Triad mechanism for client drafts (experimental, off by default), PR 10 of the disclosure
   evaluation engine.** `tret.evaluation.triad` ranks one private draft module against two public peers
   at a time (A/B/C order random) through the tournament's frozen jury, never a pinned model, with
@@ -446,6 +478,21 @@ for what to check on an existing install.
 
 ### Changed
 
+- **Cohort: datasets and vetted methods are off.** Cohort runs no longer get `lookup_dataset` or
+  `run_method` (nor `import_table` when the analysis lane is off), and the cohort prompts and
+  capability list say numbers come from the member's files, a cited web page, or Tret's own
+  calculation with its steps saved. Standard edition unchanged.
+- **Cohort plain words.** Check badges read "Numbers: N need a source", "Calculations: your own
+  method", "Page: valid" and open a short explanation; Settings guardrails and the run page use
+  everyday labels ("Fix attempts", "Limit per task", "Helpers at once", "Details: what you asked,
+  what Tret read, what it cost"). Standard wording unchanged.
+- **Saving a file that already exists writes a second file next to it** (OneDrive rename)
+  instead of failing; the reply shows the name actually written.
+- **Continue after a cut-off finishes the text.** `POST /api/chat/{id}/messages` takes
+  `continuation: true`: that turn runs with no tools, is told to carry on exactly where the reply
+  stopped, ignores attachments, and both stored messages carry `"continuation": true`. The chat
+  shows the continued reply joined to the original (one block, each part's cost line kept), and
+  preview and save address the joined text, crediting a block to the run that wrote it.
 - **HTML deliverables open on the rendered preview.** The block's toolbar now has a
   Preview | Code switch; the source is shown only under Code. The sandboxed frame is unchanged,
   and it loads lazily, so a long session does not fetch every preview at once.
@@ -577,6 +624,14 @@ for what to check on an existing install.
 
 ### Fixed
 
+- **Stop ends a run promptly.** Cancelling used to take effect only between model calls, so a
+  reply already streaming ran to its output limit and its tool calls still executed. The engine
+  now checks inside the stream and before each tool call; remaining calls are recorded as not run,
+  and the usage already incurred is booked (the provider's figure, or an estimate when Stop lands
+  before any usage arrives). Delegated helper runs stop too.
+- **Save buttons work right after you attach a folder** (no reload), and with no folder attached
+  Save opens the folder picker instead of staying greyed out.
+- **The chat stays pinned to the newest message** while content below it finishes loading.
 - **Cancelling a credibility pass no longer leaves a review stuck as `running`.** A review the
   runner had claimed but not yet started a call for, when the cancel landed, stayed `running` in
   the cancelled pass for good: cancel leaves the live runner's reviews to it, and the runner

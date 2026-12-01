@@ -462,11 +462,20 @@ async def test_bwrap_runs_the_lane_end_to_end(lane_on):
 def test_lane_and_tool_gating_helpers(monkeypatch):
     monkeypatch.setenv("TRET_UNVETTED_ANALYSIS", "true")
     get_settings.cache_clear()
-    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == ["import_table", "run_analysis"]
+    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == [
+        "import_table",
+        "web_search",
+        "fetch_url",
+        "run_analysis",
+    ]
     assert analysis_service.cohort_tool_names({"edition": "standard"}) == []
     monkeypatch.setenv("TRET_UNVETTED_ANALYSIS", "false")
     get_settings.cache_clear()
-    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == ["import_table"]
+    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == [
+        "import_table",
+        "web_search",
+        "fetch_url",
+    ]
     assert not analysis_service.lane_enabled({"edition": "cohort"})
     get_settings.cache_clear()
 
@@ -483,7 +492,7 @@ def test_cohort_prompt_block_only_in_cohort():
     std = _system()
     assert "Learning edition" not in std and "run_analysis" not in std
     cohort = _system(cohort=True)
-    for needle in ("facility_inventory", "illustrative", "propose_connected_write", "draft_file", "_brand", "raw=true"):
+    for needle in ("official source", "illustrative", "propose_connected_write", "draft_file", "_brand", "raw=true"):
         assert needle in cohort, needle
     assert "run_analysis" not in cohort
     both = _system(cohort=True, unvetted_analysis=True)

@@ -32,7 +32,8 @@ import { RoutingBadge } from '../components/shared/RoutingBadge'
 import { StatusBadge } from '../components/shared/StatusBadge'
 import { DelegationPanel } from '../components/runs/DelegationPanel'
 import { RunGuardrailsBlock } from '../components/settings/GuardrailsPanel'
-import { useCanOpen } from '../edition'
+import { useCanOpen, useEdition } from '../edition'
+import { RUN_WORDS, isCohort } from '../components/shared/plainWords'
 
 const LIVE_STATUSES = ['queued', 'running']
 
@@ -41,6 +42,8 @@ export function RunDetailView() {
   const queryClient = useQueryClient()
   // Approvals is hidden in the cohort edition, so findings show without a link.
   const canOpen = useCanOpen()
+  // The cohort edition gets plain section titles; the data shown is the same.
+  const plain = isCohort(useEdition())
 
   const runQuery = useQuery({
     queryKey: ['run', id],
@@ -119,9 +122,9 @@ export function RunDetailView() {
       {/* Header */}
       <div className="row" style={{ flexWrap: 'wrap' }}>
         <h1 className="view-title" style={{ marginBottom: 0 }}>
-          {harnessName}
+          {plain ? RUN_WORDS.header : harnessName}
         </h1>
-        <span className="chip">{run.task_type}</span>
+        <span className="chip">{plain ? harnessName : run.task_type}</span>
         <StatusBadge status={status} />
         <RoutingBadge routing={routing} />
         <span style={{ flex: 1 }} />
@@ -194,7 +197,7 @@ export function RunDetailView() {
       {/* Task input */}
       <div>
         <div className="mono-label" style={{ marginBottom: 6 }}>
-          Task input
+          {plain ? RUN_WORDS.asked : 'Task input'}
         </div>
         <pre className="code-block" style={{ maxHeight: 140 }}>
           {JSON.stringify(run.task_input, null, 2)}
@@ -292,7 +295,7 @@ export function RunDetailView() {
       )}
 
       {/* Context composition — where the prompt tokens went */}
-      {composition && <ContextComposition composition={composition} />}
+      {composition && <ContextComposition composition={composition} title={plain ? RUN_WORDS.read : undefined} />}
 
       {/* Both rare, and both shown only when they happened: a run that used one
           model and never compacted should look exactly as it always has. */}
@@ -313,6 +316,7 @@ export function RunDetailView() {
       <DelegationPanel run={run} />
 
       {/* Provenance + footer */}
+      {plain && <div className="mono-label">{RUN_WORDS.cost}</div>}
       <ProvenanceCard
         model={routing?.chosen_model ?? run.model_used}
         doctrineSha={run.doctrine_sha}

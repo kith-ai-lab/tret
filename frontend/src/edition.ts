@@ -13,8 +13,9 @@ export interface NavItem {
 }
 
 // Single source of truth for per-edition navigation. `standard` is the full
-// sidebar, in today's order, with nothing hidden. `cohort` is a lean list:
-// sessions plus the audit and carbon pages (Runs, Analytics, Emissions).
+// sidebar, in today's order, with nothing hidden except the cohort-only
+// Footprint. `cohort` is a lean list: sessions plus one Footprint page that replaces Runs, Analytics and Emissions
+// (those routes still work by URL; chat replies link to `/runs/<id>`).
 // Approvals, Deliverables and Documents are hidden in cohort because the cohort
 // deploy approves drafts, connected writes and findings automatically
 // (TRET_AUTO_APPROVE_DEFAULT) and members add files through the composer's "+"
@@ -36,14 +37,14 @@ const EDITIONS: Record<Edition, { nav: NavItem[]; hiddenPrefixes: string[]; exac
       { to: '/harnesses', label: 'Harnesses' },
       { to: '/settings', label: 'Settings' },
     ],
-    hiddenPrefixes: [],
+    // Footprint is the cohort's single carbon/credits page; standard keeps
+    // Runs, Analytics and Emissions, so the cohort page bounces home here.
+    hiddenPrefixes: ['/footprint'],
   },
   cohort: {
     nav: [
       { to: '/', label: 'Sessions' },
-      { to: '/runs', label: 'Runs' },
-      { to: '/analytics', label: 'Analytics' },
-      { to: '/emissions', label: 'Emissions' },
+      { to: '/footprint', label: 'Footprint' },
       { to: '/settings', label: 'Settings' },
     ],
     hiddenPrefixes: [

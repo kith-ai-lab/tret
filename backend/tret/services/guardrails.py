@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from tret.config import Settings
+from tret.services.edition import resolve_edition
 
 #: Rewrites the prose number check may ask for before a reply ships flagged
 #: ``unresolved``. 2 is the historical behaviour (GROUNDING_MAX_REPAIRS = 3
@@ -48,6 +49,9 @@ class GuardrailConfig:
     # Max subagents per delegation call. None = the instance's TRET_MAX_FANOUT;
     # 0 = no delegation at all. Always <= TRET_MAX_FANOUT.
     max_subagents: int | None = None
+    # Cohort edition: every file Tret produces is saved to the session folder as
+    # a new version. Always False in the standard edition.
+    autosave: bool = False
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -100,7 +104,15 @@ def resolve_guardrails(settings: Settings, workspace_settings: dict | None) -> G
         web_research=web_research,
         spend_cap_usd=spend_cap,
         max_subagents=max_subagents,
+        autosave=_autosave_on(settings, workspace_settings, raw),
     )
+
+
+def _autosave_on(settings: Settings, workspace_settings: dict | None, raw: dict) -> bool:
+    """On by default in the cohort edition, never in the standard one."""
+    if resolve_edition(workspace_settings, settings.edition) != "cohort":
+        return False
+    return _as_bool(raw.get("autosave"), True)
 
 
 def operator_state(settings: Settings) -> dict[str, Any]:
@@ -160,6 +172,24 @@ TIERS: list[dict[str, str]] = [
 ]
 
 
+#: Cohort-edition wording of the tier headings (plain words for non-technical members).
+COHORT_TIER_TEXT: dict[str, dict[str, str]] = {
+    "locked": {
+        "title": "Always on",
+        "description": "Rules that hold for every task. There is no switch for them anywhere.",
+    },
+    "member": {
+        "title": "You can adjust",
+        "description": "Checks and limits a workspace admin can tune. They can only be made "
+        "stricter than the server's limits, never looser.",
+    },
+    "operator": {
+        "title": "Set by whoever runs Tret",
+        "description": "Settings for the whole server. You can see them here but not change them.",
+    },
+}
+
+
 class GuardrailValidationError(ValueError):
     """A bad member-settings update; ``errors`` are the 422 messages."""
 
@@ -175,6 +205,7 @@ MEMBER_KEYS = (
     "web_research",
     "spend_cap_usd",
     "max_subagents",
+    "autosave",
 )
 
 
@@ -202,7 +233,7 @@ def validate_update(body: Any, settings: Settings) -> dict[str, Any]:
         if key not in MEMBER_KEYS:
             errors.append(f"Unknown guardrail setting: {key!r}.")
     fanout = max(0, int(settings.max_fanout))
-    for key in ("number_check", "html_check", "web_research"):
+    for key in ("number_check", "html_check", "web_research", "autosave"):
         if key in body:
             if isinstance(body[key], bool):
                 out[key] = body[key]
@@ -333,84 +364,143 @@ def build_catalog(
     # turn whichever check asked for it.
     shared = dict(overhead, shared_with="number_check+html_check") if overhead else None
     on_off = lambda b: "on" if b else "off"  # noqa: E731
+    cohort = resolve_edition(workspace_settings, settings.edition) == "cohort"
+
+    def words(standard: str, plain: str) -> str:
+        """The cohort edition gets plain words; the standard edition is unchanged."""
+        return plain if cohort else standard
 
     locked = [
-        _item("numbers_from_lookups_or_methods", "locked", "Numbers come from lookups or vetted methods",
-              "Figures in a deliverable must trace to a dataset lookup, a vetted method run or something "
-              "you supplied. Figures from the unvetted lane are always labelled unvetted.",
+        _item("numbers_from_lookups_or_methods", "locked",
+              words("Numbers come from lookups or vetted methods",
+                    "Numbers always trace to a file, a calculation or a web page"),
+              words("Figures in a deliverable must trace to a dataset lookup, a vetted method run or something "
+                    "you supplied. Figures from the unvetted lane are always labelled unvetted.",
+                    "Every number in a deliverable must come from a file you gave Tret, a calculation it "
+                    "ran or a web page it read. Numbers from your own method are always labelled as such."),
               value=True, state="always on"),
-        _item("provenance", "locked", "Provenance on every run",
-              "Every run records what it read, which models answered, what it cost and its energy estimate.",
+        _item("provenance", "locked",
+              words("Provenance on every run", "A record of every task"),
+              words("Every run records what it read, which models answered, what it cost and its energy estimate.",
+                    "Every task records what Tret read, which models answered, what it cost and its "
+                    "energy estimate."),
               value=True, state="always on"),
         _item("draft_until_approved", "locked", "Drafts stay drafts until approved",
-              "Findings and drafted sections are not final until a person (or the workspace's "
-              "auto-approval policy, which is logged) approves them.",
+              words("Findings and drafted sections are not final until a person (or the workspace's "
+                    "auto-approval policy, which is logged) approves them.",
+                    "Drafted sections are not final until a person approves them, or your workspace's "
+                    "automatic approval does (it keeps a log)."),
               value=True, state="always on"),
-        _item("create_only_writes", "locked", "File writes never overwrite",
-              "Saving to a connected folder creates a new file; an existing file is never replaced.",
+        _item("create_only_writes", "locked",
+              words("File writes never overwrite", "Saving never overwrites a file"),
+              words("Saving to a connected folder creates a new file; an existing file is never replaced.",
+                    "Saving to a connected folder creates a new file. An existing file is never replaced."),
               value=True, state="always on"),
     ]
     member = [
-        _item("number_check", "member", "Number check",
-              "Checks every figure in a reply against what the run actually retrieved or you wrote, "
-              "and asks the model to rewrite the reply if one does not trace.",
+        _item("number_check", "member",
+              words("Number check", "Number check"),
+              words("Checks every figure in a reply against what the run actually retrieved or you wrote, "
+                    "and asks the model to rewrite the reply if one does not trace.",
+                    "Checks every number in a reply against what Tret read or you wrote, and asks it "
+                    "to fix the reply if one does not trace."),
               value=cfg.number_check, state=on_off(cfg.number_check), adjustable=True,
               overhead=shared),
-        _item("repair_attempts", "member", "Rewrites allowed",
-              "How many times the model may be asked to rewrite a reply after a check fails. "
-              "0 means the reply ships flagged instead.",
+        _item("repair_attempts", "member",
+              words("Rewrites allowed", "Fix attempts"),
+              words("How many times the model may be asked to rewrite a reply after a check fails. "
+                    "0 means the reply ships flagged instead.",
+                    "How many times Tret may try to fix a reply after a check fails. "
+                    "0 means the reply is shown with a warning instead."),
               value=cfg.repair_attempts, state=str(cfg.repair_attempts), adjustable=True,
               bounds={"min": 0, "max": MAX_REPAIR_ATTEMPTS}),
-        _item("html_check", "member", "HTML check",
-              "Checks HTML in a reply for unclosed tags, stray table cells and cut-off documents, "
-              "and asks the model to reissue the file once if it finds any.",
+        _item("html_check", "member",
+              words("HTML check", "Page check"),
+              words("Checks HTML in a reply for unclosed tags, stray table cells and cut-off documents, "
+                    "and asks the model to reissue the file once if it finds any.",
+                    "Checks web pages in a reply for unclosed tags, broken tables and cut-off files, "
+                    "and asks Tret to redo the file once if it finds any."),
               value=cfg.html_check, state=on_off(cfg.html_check), adjustable=True,
               overhead=shared),
         _item("web_research", "member", "Web research",
-              "Lets the model search the web and fetch pages from the operator's allowlist. "
-              "You can turn it off; you cannot turn on what the operator has not allowed.",
+              words("Lets the model search the web and fetch pages from the operator's allowlist. "
+                    "You can turn it off; you cannot turn on what the operator has not allowed.",
+                    "Lets Tret search the web and read pages from an approved list. "
+                    "You can turn it off; you cannot turn on what whoever runs Tret has not allowed."),
               value=cfg.web_research,
-              state=on_off(cfg.web_research) if op["web_research_allowed"] else "not allowed by the operator",
+              state=on_off(cfg.web_research) if op["web_research_allowed"]
+              else words("not allowed by the operator", "not allowed on this server"),
               adjustable=bool(op["web_research_allowed"])),
-        _item("spend_cap_usd", "member", "Spend cap per run (USD)",
-              "A lower ceiling on what one run (including its subagents) may spend. It can only "
-              "tighten the harness cap, never raise it.",
+        _item("spend_cap_usd", "member",
+              words("Spend cap per run (USD)", "Limit per task (USD)"),
+              words("A lower ceiling on what one run (including its subagents) may spend. It can only "
+                    "tighten the harness cap, never raise it.",
+                    "A lower ceiling on what one task (including its helpers) may spend. It can only "
+                    "lower the usual limit, never raise it."),
               value=cfg.spend_cap_usd,
-              state="harness cap" if cfg.spend_cap_usd is None else f"${cfg.spend_cap_usd:g} per run",
+              state=words("harness cap", "usual limit") if cfg.spend_cap_usd is None
+              else f"${cfg.spend_cap_usd:g} per {words('run', 'task')}",
               adjustable=True, bounds={"min": SPEND_CAP_MIN_USD, "max": SPEND_CAP_MAX_USD}),
-        _item("max_subagents", "member", "Subagents per call",
-              "The most subagents one delegation call may start. 0 turns delegation off.",
+        _item("max_subagents", "member",
+              words("Subagents per call", "Helpers at once"),
+              words("The most subagents one delegation call may start. 0 turns delegation off.",
+                    "The most helpers Tret may start at once for one task. 0 turns helpers off."),
               value=(None if fanout <= 0 else fanout) if cfg.max_subagents is None else cfg.max_subagents,
-              state=(("no limit" if fanout <= 0 else "instance limit")
+              state=(("no limit" if fanout <= 0 else words("instance limit", "server limit"))
                      if cfg.max_subagents is None else str(cfg.max_subagents)),
               adjustable=True, bounds={"min": 0, "max": fanout if fanout > 0 else None}),
     ]
+    if cohort:
+        member.append(
+            _item("autosave", "member", "Save files automatically",
+                  "Every file Tret produces is saved to the session folder as a new version. "
+                  "Nothing is overwritten.",
+                  value=cfg.autosave, state=on_off(cfg.autosave), adjustable=True)
+        )
     operator = [
-        _item("code_sandbox_network_isolation", "operator", "Code sandbox network isolation",
-              "Methods and analysis code run with no network access when the host supports it.",
+        _item("code_sandbox_network_isolation", "operator",
+              words("Code sandbox network isolation", "Calculations run without internet"),
+              words("Methods and analysis code run with no network access when the host supports it.",
+                    "Methods and Tret's own calculations run with no internet access when the "
+                    "computer supports it."),
               value=op["code_sandbox_network_isolation"], state=on_off(op["code_sandbox_network_isolation"])),
-        _item("pack_integrity", "operator", "Pack integrity",
-              "Packs are verified against their recorded hashes before their methods run.",
+        _item("pack_integrity", "operator",
+              words("Pack integrity", "Method files are checked"),
+              words("Packs are verified against their recorded hashes before their methods run.",
+                    "Method packs are checked against their recorded fingerprints before they run."),
               value=op["pack_integrity"], state=on_off(op["pack_integrity"])),
-        _item("unvetted_analysis", "operator", "Unvetted analysis lane",
-              "Whether the model may run its own calculations (cohort edition only). Results are "
-              "always labelled unvetted and never feed verdict citations.",
+        _item("unvetted_analysis", "operator",
+              words("Unvetted analysis lane", "Your own method calculations"),
+              words("Whether the model may run its own calculations (cohort edition only). Results are "
+                    "always labelled unvetted and never feed verdict citations.",
+                    "Whether Tret may run its own calculations. Results are always labelled as "
+                    "your own method and never count as an approved method."),
               value=op["unvetted_analysis"], state=on_off(op["unvetted_analysis"])),
-        _item("research_allowlist_hosts", "operator", "Research allowlist",
-              "How many web hosts research tools may reach.",
-              value=op["research_allowlist_hosts"], state=f"{op['research_allowlist_hosts']} hosts"),
-        _item("degenerate_output_guard", "operator", "Degenerate-output guard",
-              "Stops a model that loops on the same token, retries once on another model, and "
-              "never reports such a run as completed.",
+        _item("research_allowlist_hosts", "operator",
+              words("Research allowlist", "Approved websites"),
+              words("How many web hosts research tools may reach.",
+                    "How many websites Tret's web research may reach."),
+              value=op["research_allowlist_hosts"],
+              state=f"{op['research_allowlist_hosts']} {words('hosts', 'websites')}"),
+        _item("degenerate_output_guard", "operator",
+              words("Degenerate-output guard", "Stuck-reply guard"),
+              words("Stops a model that loops on the same token, retries once on another model, and "
+                    "never reports such a run as completed.",
+                    "Stops a model that keeps repeating itself, tries once more on another model, and "
+                    "never reports such a task as finished."),
               value=op["degenerate_output_guard"], state=on_off(op["degenerate_output_guard"])),
         _item("output_limit", "operator", "Reply length limit",
-              "The most tokens the chat model may write in one turn; a reply that hits it is "
-              "marked cut off.",
+              words("The most tokens the chat model may write in one turn; a reply that hits it is "
+                    "marked cut off.",
+                    "The most text Tret may write in one reply; a reply that hits it is "
+                    "marked as stopped."),
               value=int(output_limit or DEFAULT_OUTPUT_LIMIT),
               state=f"{int(output_limit or DEFAULT_OUTPUT_LIMIT)} tokens"),
     ]
     return {
-        "tiers": [dict(t) for t in TIERS],
+        "tiers": [
+            {**t, **(COHORT_TIER_TEXT.get(t["id"], {}) if cohort else {})} for t in TIERS
+        ],
         "items": locked + member + operator,
         "member": asdict(cfg),
     }

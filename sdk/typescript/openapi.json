@@ -2459,6 +2459,18 @@
             ],
             "title": "Block"
           },
+          "fence": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fence"
+          },
           "filename": {
             "maxLength": 400,
             "minLength": 1,
@@ -2491,6 +2503,11 @@
       },
       "SendMessageBody": {
         "properties": {
+          "continuation": {
+            "default": false,
+            "title": "Continuation",
+            "type": "boolean"
+          },
           "document_ids": {
             "items": {
               "format": "uuid",
@@ -3448,6 +3465,141 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/accepted-files": {
+      "get": {
+        "description": "Accepted state of several saved files at once (ids not in this workspace are omitted).",
+        "operationId": "accepted_states_api_accepted_files_get",
+        "parameters": [
+          {
+            "description": "Comma-separated saved-file finding ids",
+            "in": "query",
+            "name": "finding_ids",
+            "required": true,
+            "schema": {
+              "description": "Comma-separated saved-file finding ids",
+              "title": "Finding Ids",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Accepted States Api Accepted Files Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Accepted States",
+        "tags": [
+          "accepted-files"
+        ]
+      }
+    },
+    "/api/accepted-files/{finding_id}": {
+      "delete": {
+        "operationId": "unaccept_file_api_accepted_files__finding_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "finding_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Finding Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Unaccept File Api Accepted Files  Finding Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unaccept File",
+        "tags": [
+          "accepted-files"
+        ]
+      },
+      "post": {
+        "operationId": "accept_file_api_accepted_files__finding_id__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "finding_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Finding Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Accept File Api Accepted Files  Finding Id  Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Accept File",
+        "tags": [
+          "accepted-files"
+        ]
+      }
+    },
     "/api/admin/telemetry": {
       "get": {
         "operationId": "get_telemetry_api_admin_telemetry_get",
@@ -11663,6 +11815,56 @@
         "summary": "Retry Finding Upload",
         "tags": [
           "findings"
+        ]
+      }
+    },
+    "/api/footprint": {
+      "get": {
+        "description": "Runs (top-level and helper runs) and per-reply checks for this workspace,\nnewest first. `days` limits both to that many days back; omit for all time.",
+        "operationId": "footprint_api_footprint_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 3650,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Days"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Footprint",
+        "tags": [
+          "footprint"
         ]
       }
     },
