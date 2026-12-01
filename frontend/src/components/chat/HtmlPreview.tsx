@@ -74,10 +74,12 @@ export function HtmlPreview({
   /** Persisted messages: the server preview endpoint for this block. Absent for
    *  content the server does not have (shown via srcdoc, scripts inert). */
   serverUrl?: string
-  /** The code view of the same source, rendered under the toolbar. */
+  /** The code view of the same source, shown under the toolbar when "Code"
+   *  is picked (the rendered preview is the default). */
   children?: ReactNode
 }) {
-  const [showPreview, setShowPreview] = useState(false)
+  // Opens on the rendered page; the source is one click away under "Code".
+  const [view, setView] = useState<'preview' | 'code'>('preview')
   const filename = deliverableFilename(html)
 
   const openInTab = () => {
@@ -107,9 +109,14 @@ export function HtmlPreview({
     <div className="html-preview">
       <div className="html-preview-bar">
         <span className="html-preview-label">HTML</span>
-        <button type="button" aria-pressed={showPreview} onClick={() => setShowPreview((v) => !v)}>
-          {showPreview ? 'Hide preview' : 'Preview'}
-        </button>
+        <span className="html-preview-tabs" role="group" aria-label="Show">
+          <button type="button" aria-pressed={view === 'preview'} onClick={() => setView('preview')}>
+            Preview
+          </button>
+          <button type="button" aria-pressed={view === 'code'} onClick={() => setView('code')}>
+            Code
+          </button>
+        </span>
         <button type="button" onClick={openInTab}>
           Open in new tab
         </button>
@@ -128,18 +135,30 @@ export function HtmlPreview({
       <div className="html-preview-status" role="note">
         Preview of model-generated content. Don&apos;t enter passwords or personal details into it.
       </div>
-      {showPreview &&
+      {view === 'preview' &&
         (serverUrl ? (
-          <iframe className="html-preview-frame" title="HTML preview" sandbox={HTML_SANDBOX} src={serverUrl} />
+          <iframe
+            className="html-preview-frame"
+            title="HTML preview"
+            sandbox={HTML_SANDBOX}
+            src={serverUrl}
+            loading="lazy"
+          />
         ) : (
           <>
-            <iframe className="html-preview-frame" title="HTML preview" sandbox={HTML_SANDBOX} srcDoc={html} />
+            <iframe
+              className="html-preview-frame"
+              title="HTML preview"
+              sandbox={HTML_SANDBOX}
+              srcDoc={html}
+              loading="lazy"
+            />
             {conversationId && (
               <div className="html-preview-status">Interactive parts run once the reply is saved.</div>
             )}
           </>
         ))}
-      {children}
+      {view === 'code' && children}
     </div>
   )
 }
