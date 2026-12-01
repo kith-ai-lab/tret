@@ -228,6 +228,41 @@ async def _cancel(env, pid):
         await cr.cancel_pass(db, workspace_id=env.world.ws.id, pass_id=pid)
 
 
+def test_a_review_claimed_before_a_cancel_but_not_yet_started_is_skipped(env, monkeypatch):
+    """The runner has claimed reviews (`running`) but not yet attached their runs when the pass is cancelled.
+    Cancel leaves a review the live runner holds to that runner, so the runner must hand it back as skipped
+    when it finds the pass cancelled, not leave it `running` in a cancelled pass for good."""
+    batch, _ = reports(env, 2)
+    pid = create(env, batch_id=batch)
+    real = cr.sealed.credibility_payload
+    status = {}
+
+    async def go():
+        claimed = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def payload(db, report_id, **kw):
+            claimed.set()  # claimed, and its run not attached yet
+            await cancelled.wait()
+            return await real(db, report_id, **kw)
+
+        monkeypatch.setattr(cr.sealed, "credibility_payload", payload)
+        async with env.world.factory() as db:
+            await cr.start_pass(db, workspace_id=env.world.ws.id, pass_id=pid, budget_usd=100, services=env.svc)
+        await asyncio.wait_for(claimed.wait(), 20)
+        async with env.world.factory() as db:
+            status["cancel"] = (await cr.cancel_pass(db, workspace_id=env.world.ws.id, pass_id=pid)).status
+        cancelled.set()
+        assert await cr.drain(60)
+
+    asyncio.run(go())
+    assert status["cancel"] == "cancelled" and get(env, pid).status == "cancelled"
+    rows = reviews(env, pid)
+    assert rows and all(r.status == "skipped" and r.claimed_by is None and r.run_id is None for r in rows), [(r.status, r.run_id) for r in rows]
+    assert env.judge.calls == [] and Decimal(get(env, pid).spent_usd) == 0  # no call was made, nothing was spent
+    assert fetch(env.world, lambda db: db.execute(select(CredibilityReviewRun))).scalars().all() == []
+
+
 def test_cancel_books_a_dead_runners_run_exactly_once(env):
     batch, _ = reports(env, 2)
     pid = create(env, batch_id=batch)

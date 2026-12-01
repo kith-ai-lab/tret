@@ -596,7 +596,8 @@ async def book_run(db: AsyncSession, pass_id: uuid.UUID, run: Run | None, review
 async def cancel_pass(db: AsyncSession, *, workspace_id: uuid.UUID, pass_id: uuid.UUID) -> CredibilityPass:
     """Stop a pass for good. Reviews that never ran become `skipped`; one whose call has already ended
     with no runner left to settle it has its run's spend booked (once) and is skipped; a call still in
-    flight in a live runner is settled by that runner (its spend is booked then). Freezes are released."""
+    flight in a live runner is settled by that runner (its spend is booked then), and a review that runner
+    claimed but had not started is skipped by it (`_Runner._release_unstarted`). Freezes are released."""
     p = await get_pass(db, workspace_id=workspace_id, pass_id=pass_id)
     lease = _aware(p.lease_until)
     owner = p.lease_owner
@@ -1193,8 +1194,9 @@ class _Runner:
                     .values(run_id=run_id, input_mode=payload.input_mode, report_sha256=payload.report_sha256,
                             prompt_sha256=payload.prompt_sha256, model=arm.model, freeze_id=arm.freeze_id)
                 )
-                if res.rowcount != 1:  # replaced meanwhile: spend nothing
+                if res.rowcount != 1:  # cancelled or replaced meanwhile: spend nothing, and hand the claim back
                     await db.rollback()
+                    await self._release_unstarted(rv.id)
                     self.stopped = True
                     return
                 await db.commit()
@@ -1204,6 +1206,27 @@ class _Runner:
             await asyncio.shield(self._close_unstarted(run_id))
             raise
         await self._settle(rv.id, run_id, profile, arm, None)
+
+    async def _release_unstarted(self, review_id: uuid.UUID) -> None:
+        """A review this runner claimed but could not attach a run to, because the pass was cancelled or the
+        lease moved on. Cancel leaves a review the live runner holds to that runner, so in a cancelled pass
+        nobody else would ever settle it: it is skipped, as cancel skips an unclaimed one. Otherwise it goes
+        back to pending for whoever holds the pass now (orphan recovery would do the same, later). No call
+        was made, so nothing is booked."""
+        try:
+            async with self.factory() as db:
+                pstatus = (await db.execute(select(CredibilityPass.status).where(CredibilityPass.id == self.pid))).scalar_one_or_none()
+                values = (dict(status="skipped", error="pass cancelled", claimed_by=None) if pstatus == "cancelled"
+                          else dict(status="pending", claimed_by=None))
+                await db.execute(
+                    update(CredibilityReview)
+                    .where(CredibilityReview.id == review_id, CredibilityReview.claimed_by == self.owner,
+                           CredibilityReview.status == "running", CredibilityReview.run_id.is_(None))
+                    .values(**values)
+                )
+                await db.commit()
+        except Exception:  # noqa: BLE001 - a resumed pass's orphan recovery still puts it back
+            log.warning("credibility pass %s could not release review %s", self.pid, review_id, exc_info=True)
 
     async def _close_unstarted(self, run_id: uuid.UUID) -> None:
         """A run the interruption cut off before `execute_direct` started it (still `queued`; a run it
