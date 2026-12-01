@@ -4,6 +4,44 @@
  */
 
 export interface paths {
+    "/api/accepted-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Accepted States
+         * @description Accepted state of several saved files at once (ids not in this workspace are omitted).
+         */
+        get: operations["accepted_states_api_accepted_files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accepted-files/{finding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accept File */
+        post: operations["accept_file_api_accepted_files__finding_id__post"];
+        /** Unaccept File */
+        delete: operations["unaccept_file_api_accepted_files__finding_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/telemetry": {
         parameters: {
             query?: never;
@@ -3222,6 +3260,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/footprint": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Footprint
+         * @description Runs (top-level and helper runs) and per-reply checks for this workspace,
+         *     newest first. `days` limits both to that many days back; omit for all time.
+         */
+        get: operations["footprint_api_footprint_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/guardrails": {
         parameters: {
             query?: never;
@@ -5534,6 +5593,8 @@ export interface components {
         SaveFileBody: {
             /** Block */
             block?: number | null;
+            /** Fence */
+            fence?: number | null;
             /** Filename */
             filename: string;
             /** Message */
@@ -5543,6 +5604,11 @@ export interface components {
         };
         /** SendMessageBody */
         SendMessageBody: {
+            /**
+             * Continuation
+             * @default false
+             */
+            continuation: boolean;
             /** Document Ids */
             document_ids?: string[];
             /** Model Override */
@@ -5845,6 +5911,106 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    accepted_states_api_accepted_files_get: {
+        parameters: {
+            query: {
+                /** @description Comma-separated saved-file finding ids */
+                finding_ids: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    accept_file_api_accepted_files__finding_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                finding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unaccept_file_api_accepted_files__finding_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                finding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_telemetry_api_admin_telemetry_get: {
         parameters: {
             query?: never;
@@ -11428,6 +11594,37 @@ export interface operations {
             path: {
                 finding_id: string;
             };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    footprint_api_footprint_get: {
+        parameters: {
+            query?: {
+                days?: number | null;
+            };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
