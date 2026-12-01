@@ -55,18 +55,18 @@ def test_fenced_blocks_index_all_languages_in_order():
 async def test_fence_save_uses_language_extension_and_content(env, conn, graph):
     await _set(env, [{"role": "user", "content": "go"}, {"role": "assistant", "content": REPLY, "run_id": str(env.run.id)}])
     out = await _save(env, filename="week-3-summary.csv", message=1, fence=2)
-    assert out["status"] == "uploaded" and out["filename"] == "week-3-summary.csv"
+    assert out["status"] == "uploaded" and out["filename"] == "week-3-summary-v1.csv"
     def mains():
         return [c for c in graph if not c["filename"].endswith(".audit.json")]
 
     assert mains()[0]["data"] == b"site,kwh\nA,100" and mains()[0]["content_type"] == "text/csv"
     # extension follows the block's language, not the client's name
     out = await _save(env, filename="notes", message=1, fence=0)
-    assert out["filename"] == "notes.md" and mains()[1]["content_type"] == "text/markdown"
+    assert out["filename"] == "notes-v1.md" and mains()[1]["content_type"] == "text/markdown"
     out = await _save(env, filename="d.md", message=1, fence=4)
-    assert out["filename"] == "d.md.json" and mains()[2]["content_type"] == "application/json"
+    assert out["filename"] == "d.md-v1.json" and mains()[2]["content_type"] == "application/json"
     out = await _save(env, filename="deck.html", message=1, fence=3)
-    assert mains()[-1]["content_type"] == "text/html" and out["filename"] == "deck.html"
+    assert mains()[-1]["content_type"] == "text/html" and out["filename"] == "deck-v1.html"
     # old clients: block still addresses html blocks only
     await _save(env, filename="old.html", message=1, block=0)
     assert mains()[-1]["data"] == b"<p>deck</p>"
@@ -81,7 +81,7 @@ async def test_fence_refusals(env, conn, graph):
     assert graph == []
 
 
-async def test_resave_renames_instead_of_failing(env, conn, graph):
+async def test_resave_renames_instead_of_failing(env, conn, graph, monkeypatch):
     await _set(env, [{"role": "assistant", "content": REPLY, "run_id": str(env.run.id)}])
 
     async def renaming(db, **kw):
@@ -96,6 +96,9 @@ async def test_resave_renames_instead_of_failing(env, conn, graph):
     import tret.services.connections as conns
 
     conns.upload_connected_file = renaming  # the `graph` fixture's monkeypatch restores it
+    # Versioning (cohort) normally keeps two saves from ever colliding; switch it
+    # off here to exercise OneDrive's rename-on-conflict, which stays as the backstop.
+    monkeypatch.setattr(chat_files, "versioned_name", lambda name, earlier: name)
     first = await _save(env, filename="deck.html", message=0, fence=3)
     second = await _save(env, filename="deck.html", message=0, fence=3)
     assert first["filename"] == "deck.html" and second["filename"] == "deck 1.html"

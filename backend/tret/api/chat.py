@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from tret.api.auth import current_user
+from tret.api.chat_files import autosave_reply
 from tret.api.connections import USE_ACTION, require_connections_gate
 from tret.api.workspace import WorkspaceContext, current_project, current_workspace, project_in_workspace
 from tret.db.engine import get_db, get_session_factory
@@ -751,6 +752,11 @@ def _saved_file(f: Finding) -> dict:
         "sha256": payload.get("content_sha256") or audit.get("sha256"),
         "audit_filename": audit.get("filename"),
         "audit_web_url": audit.get("web_url"),
+        # Autosave (cohort): saved without a click; `message`/`fence` say which
+        # block of which reply this is (first message of the reply, index among all fences).
+        "auto": bool(payload.get("auto")),
+        "message": payload.get("message"),
+        "fence": payload.get("fence"),
     }
 
 
@@ -1126,4 +1132,10 @@ async def _execute_and_record(run_id: uuid.UUID, conversation_id: uuid.UUID) -> 
         if run is None or conv is None:
             return
         conv.messages = [*(conv.messages or []), _assistant_message(run)]
+        last_message = len(conv.messages) - 1
         await db.commit()
+    # Cohort autosave runs behind the turn: its completion events never wait for
+    # an upload, and `autosave_reply` never raises.
+    task = asyncio.create_task(autosave_reply(conversation_id, last_message))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)

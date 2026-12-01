@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from tret.config import Settings
+from tret.services.edition import resolve_edition
 
 #: Rewrites the prose number check may ask for before a reply ships flagged
 #: ``unresolved``. 2 is the historical behaviour (GROUNDING_MAX_REPAIRS = 3
@@ -48,6 +49,9 @@ class GuardrailConfig:
     # Max subagents per delegation call. None = the instance's TRET_MAX_FANOUT;
     # 0 = no delegation at all. Always <= TRET_MAX_FANOUT.
     max_subagents: int | None = None
+    # Cohort edition: every file Tret produces is saved to the session folder as
+    # a new version. Always False in the standard edition.
+    autosave: bool = False
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -100,7 +104,15 @@ def resolve_guardrails(settings: Settings, workspace_settings: dict | None) -> G
         web_research=web_research,
         spend_cap_usd=spend_cap,
         max_subagents=max_subagents,
+        autosave=_autosave_on(settings, workspace_settings, raw),
     )
+
+
+def _autosave_on(settings: Settings, workspace_settings: dict | None, raw: dict) -> bool:
+    """On by default in the cohort edition, never in the standard one."""
+    if resolve_edition(workspace_settings, settings.edition) != "cohort":
+        return False
+    return _as_bool(raw.get("autosave"), True)
 
 
 def operator_state(settings: Settings) -> dict[str, Any]:
@@ -175,6 +187,7 @@ MEMBER_KEYS = (
     "web_research",
     "spend_cap_usd",
     "max_subagents",
+    "autosave",
 )
 
 
@@ -202,7 +215,7 @@ def validate_update(body: Any, settings: Settings) -> dict[str, Any]:
         if key not in MEMBER_KEYS:
             errors.append(f"Unknown guardrail setting: {key!r}.")
     fanout = max(0, int(settings.max_fanout))
-    for key in ("number_check", "html_check", "web_research"):
+    for key in ("number_check", "html_check", "web_research", "autosave"):
         if key in body:
             if isinstance(body[key], bool):
                 out[key] = body[key]
@@ -385,6 +398,13 @@ def build_catalog(
                      if cfg.max_subagents is None else str(cfg.max_subagents)),
               adjustable=True, bounds={"min": 0, "max": fanout if fanout > 0 else None}),
     ]
+    if resolve_edition(workspace_settings, settings.edition) == "cohort":
+        member.append(
+            _item("autosave", "member", "Save files automatically",
+                  "Every file Tret produces is saved to the session folder as a new version. "
+                  "Nothing is overwritten.",
+                  value=cfg.autosave, state=on_off(cfg.autosave), adjustable=True)
+        )
     operator = [
         _item("code_sandbox_network_isolation", "operator", "Code sandbox network isolation",
               "Methods and analysis code run with no network access when the host supports it.",

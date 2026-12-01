@@ -5,7 +5,7 @@
  *  message (`chatFilesApi.saveFile` names only the message and block). A save
  *  never overwrites: a name already in the folder gets a renamed second file,
  *  and the message reports the name actually written. */
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createContext,
   useCallback,
@@ -16,7 +16,13 @@ import {
   useSyncExternalStore,
 } from 'react'
 
-import { chatFilesApi, refusalMessage, type SaveFileResult } from '../../api/client'
+import {
+  chatFilesApi,
+  type ChatSavedFile,
+  type ConversationDetail,
+  refusalMessage,
+  type SaveFileResult,
+} from '../../api/client'
 import type { SaveableBlock } from './deliverables'
 import './chat-thread.css'
 
@@ -65,6 +71,26 @@ function useSaveTargets(conversationId: string) {
   const noTarget = query.isSuccess && targets.length === 0
   const reason = query.data?.reason_if_none ?? NO_FOLDER_REASON
   return { targets, slug, setSlug: setChosen, chooseFolder, noTarget, reason }
+}
+
+/** The newest autosaved file of this block (cohort edition), read from the
+ *  conversation the Chat view already holds: the entries sit on the reply's
+ *  messages (a continuation's own run carries the blocks it wrote). */
+function useAutoSaved(conversationId: string, messageIndex: number, fence?: number): ChatSavedFile | null {
+  const conversation = useQuery<ConversationDetail>({
+    queryKey: ['conversation', conversationId],
+    queryFn: skipToken, // read-only: the Chat view fetches it
+  }).data
+  if (fence === undefined || !conversation) return null
+  const messages = conversation.messages ?? []
+  let found: ChatSavedFile | null = null
+  for (let i = messageIndex; i < messages.length; i++) {
+    if (i > messageIndex && !messages[i].continuation && messages[i].role === 'assistant') break
+    for (const f of messages[i].saved_files ?? []) {
+      if (f.auto && f.status === 'uploaded' && f.message === messageIndex && f.fence === fence) found = f
+    }
+  }
+  return found
 }
 
 type Note = { kind: 'ok' | 'err'; text: string } | null
@@ -132,6 +158,7 @@ export function SaveToFolder({
   const [message, setMessage] = useState<Note>(null)
   // The lock is a ref (not the `saving` state) so a double click cannot post twice.
   const { lock, mounted } = useMountedLock()
+  const auto = useAutoSaved(conversationId, messageIndex, fence)
 
   const save = async () => {
     if (lock.current) return
@@ -163,6 +190,11 @@ export function SaveToFolder({
   return (
     <>
       <FolderSelect s={s} />
+      {auto && !message && (
+        <span className="html-preview-status ok" title={auto.path ?? undefined}>
+          ✓ Saved as {auto.filename}
+        </span>
+      )}
       {s.noTarget ? (
         <NoTargetButton s={s} />
       ) : (
@@ -170,9 +202,9 @@ export function SaveToFolder({
           type="button"
           onClick={() => void save()}
           disabled={saving}
-          title="Save this file into the folder, in a tret/ subfolder (a name already there gets a second copy)"
+          title="Save this file into the folder, in a tret/ subfolder, as the next version (nothing is overwritten)"
         >
-          {saving ? 'Saving…' : 'Save to folder'}
+          {saving ? 'Saving…' : auto ? 'Save a new version' : 'Save to folder'}
         </button>
       )}
       {s.noTarget && !message && !s.chooseFolder && <span className="html-preview-status">{s.reason}</span>}

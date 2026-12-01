@@ -444,11 +444,12 @@ async def test_r19_save_success_goes_through_the_finding_pipeline(env, conn, gra
     out = await chat_files.save_file(env.conv.id, body, env.user, _wctx(env), env.db)
     assert out["status"] == "uploaded" and out["error"] is None
     assert out["sha256"] == hashlib.sha256(b"<p>deck</p>").hexdigest()
-    assert out["audit_filename"] == "week3.html.audit.json" and out["web_url"].endswith("week3.html")
+    # the cohort edition names every save as the next version of its stem
+    assert out["audit_filename"] == "week3-v1.html.audit.json" and out["web_url"].endswith("week3-v1.html")
     f = (await env.db.execute(select(Finding))).scalars().one()
     assert f.schema_slug == "connected_write" and f.status == "approved" and f.run_id == env.run.id
     assert "conflict" not in graph[0]  # chat saves take the rename default, never "fail"
-    assert out["filename"] == "week3.html"
+    assert out["filename"] == "week3-v1.html"
     bad = chat_files.SaveFileBody(filename="../x.html", message=0, block=0)
     with pytest.raises(HTTPException) as e:
         await chat_files.save_file(env.conv.id, bad, env.user, _wctx(env), env.db)

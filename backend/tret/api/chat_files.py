@@ -19,15 +19,23 @@ member must hold the approver role and is the approver: clicking Save is their o
 act, stamped on the approval. It is
 recorded with purpose "auto" (an approval that is not a review), so saving a file
 never counts as quality evidence about the model that wrote it.
+
+Cohort edition: saves are versioned and, when the workspace's `autosave`
+guardrail is on, automatic. Every deliverable of a finished reply is saved by
+`autosave_reply` through the same `write_block` the Save button uses, as
+`<stem>-v1.<ext>`, `-v2`, ... (N = 1 + the earlier saves of that stem in the
+conversation, auto or manual); nothing is overwritten.
 """
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.api.auth import current_user
@@ -45,11 +53,14 @@ from tret.api.workspace import (
     require_workspace_approver,
 )
 from tret.config import get_settings
-from tret.db.engine import get_db
-from tret.db.models import Conversation, Finding, Run, User, Workspace
+from tret.db.engine import get_db, get_session_factory
+from tret.db.models import Conversation, Finding, Project, Run, User, Workspace
 from tret.engine.tools import MAX_CONNECTED_WRITE_CONTENT_BYTES
 from tret.services import connections as connections_service
 from tret.services.edition import resolve_edition
+from tret.services.guardrails import resolve_guardrails
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -111,23 +122,23 @@ async def _conversation(db: AsyncSession, ctx: WorkspaceContext, conversation_id
 
 
 async def _targets_for(
-    db: AsyncSession, ctx: WorkspaceContext, conv: Conversation
+    db: AsyncSession, workspace_id: uuid.UUID, conv: Conversation
 ) -> tuple[list[tuple[connections_service.WriteTarget, str]], str | None]:
     """`(targets, reason_if_none)`: the session's folders (cohort only) then the
     workspace's output folders, each tagged "session" / "workspace". Empty with
     a reason when the connection is unusable, lacks write access, or there is
     simply no folder."""
-    workspace = await db.get(Workspace, ctx.id)
+    workspace = await db.get(Workspace, workspace_id)
     cohort = resolve_edition(workspace.settings if workspace else None, get_settings().edition) == "cohort"
     try:
-        conn = await connections_service.ensure_connection_usable(db, ctx.id, connections_service.M365)
+        conn = await connections_service.ensure_connection_usable(db, workspace_id, connections_service.M365)
         if not connections_service.connection_has_write_scopes(conn):
             return [], (
                 "This workspace's Microsoft 365 connection does not have write access. An admin "
                 "needs to reconnect it with write permission in Settings → Connections."
             )
         resolved = await connections_service.resolve_write_targets(
-            db, ctx.id, session_folders=conv.connected_folders, include_session=cohort
+            db, workspace_id, session_folders=conv.connected_folders, include_session=cohort
         )
     except connections_service.ConnectionUnavailable as e:
         return [], e.reason
@@ -144,7 +155,7 @@ async def get_write_targets(
     db: AsyncSession = Depends(get_db),
 ):
     conv = await _conversation(db, ctx, conversation_id)
-    resolved, reason = await _targets_for(db, ctx, conv)
+    resolved, reason = await _targets_for(db, ctx.id, conv)
     return {
         "targets": [
             {"slug": t.slug, "label": t.label, "path": t.path, "kind": kind} for t, kind in resolved
@@ -162,7 +173,7 @@ async def save_file(
     db: AsyncSession = Depends(get_db),
 ):
     conv = await _conversation(db, ctx, conversation_id)
-    resolved, reason = await _targets_for(db, ctx, conv)
+    resolved, reason = await _targets_for(db, ctx.id, conv)
     if not resolved:
         # One code for "nowhere to save" however it came about; the message says which.
         message = NO_OUTPUT_FOLDER_MESSAGE if reason == NO_OUTPUT_FOLDER_MESSAGE else (reason or NO_OUTPUT_FOLDER_MESSAGE)
@@ -189,6 +200,7 @@ async def save_file(
     # Which part of a continued reply the saved block starts in; that part's
     # run is credited. Stays the first message for a whole-reply save.
     origin = origins[0][1]
+    fence_index: int | None = None
     if body.block is not None and body.fence is not None:
         raise HTTPException(422, "send either `block` or `fence`, not both")
     if body.fence is not None:
@@ -201,6 +213,7 @@ async def save_file(
             raise HTTPException(422, f"A '{fence.lang or 'plain'}' block cannot be saved as a file")
         safe_name = _with_extension(safe_name, saveable[0])
         content = fence.body
+        fence_index = fence.index
         origin = origin_message(origins, fence.start)
     elif body.block is None:
         content = text
@@ -209,24 +222,142 @@ async def save_file(
         if body.block >= len(blocks):
             raise HTTPException(404, "HTML block not found")
         content = blocks[body.block].body
+        fence_index = blocks[body.block].index
         origin = origin_message(origins, blocks[body.block].start)
     msg = messages[origin]
+    # The finding's run is the run of the part the block starts in, never a client choice.
+    run = await _run_of_message(db, conv, msg)
+    if run is None:
+        raise HTTPException(409, {"code": "no_run", "message": "This reply has no run to attribute a saved file to."})
+
+    workspace = await db.get(Workspace, ctx.id)
+    cohort = resolve_edition(workspace.settings if workspace else None, get_settings().edition) == "cohort"
+    # The reply's own first message addresses the saved block, the same way the
+    # buttons do; `fence` is its index among ALL fenced blocks (None = whole reply).
+    return await write_block(
+        db,
+        conv=conv,
+        workspace_id=ctx.id,
+        user_id=user.id,
+        user_name=user.display_name,
+        run=run,
+        target=target,
+        kind=kind,
+        filename=safe_name,
+        content=content,
+        version=cohort,
+        auto=False,
+        message=body.message,
+        fence=fence_index,
+    )
+
+
+async def _run_of_message(db: AsyncSession, conv: Conversation, msg: dict) -> Run | None:
+    """The run an assistant message came from, when it belongs to `conv`."""
+    raw_run_id = msg.get("run_id")
+    if not raw_run_id:
+        return None
+    try:
+        run = await db.get(Run, uuid.UUID(str(raw_run_id)))
+    except ValueError:
+        return None
+    return run if run is not None and run.conversation_id == conv.id else None
+
+
+# ── versions ─────────────────────────────────────────────────────────────────
+_VERSION_SUFFIX = re.compile(r"^(?P<stem>.+)-v\d+$")
+
+
+def _split_name(name: str) -> tuple[str, str]:
+    """`(stem, extension)` of a (possibly foldered) file name, extension without the dot."""
+    directory, sep, base = name.rpartition("/")
+    stem, dot, ext = base.rpartition(".")
+    if not dot or not stem:
+        return name, ""
+    return f"{directory}{sep}{stem}", ext
+
+
+def _version_key(name: str) -> tuple[str, str]:
+    """What two saves share when they are versions of one file: the stem without
+    any `-vN`, and the extension (html/htm, md/markdown, txt/text count as one)."""
+    stem, ext = _split_name(name)
+    m = _VERSION_SUFFIX.match(stem)
+    if m:
+        stem = m.group("stem")
+    ext = ext.lower()
+    group = next((g for g in _EXTENSION_GROUPS if ext in g), (ext,))
+    return stem.lower(), group[0]
+
+
+def versioned_name(name: str, earlier: list[str]) -> str:
+    """`name` as `<stem>-v<N>.<ext>`, N = 1 + how many of the `earlier` saved
+    names are versions of the same stem. The length limits still hold: the stem
+    is trimmed, never the suffix."""
+    key = _version_key(name)
+    n = 1 + sum(1 for e in earlier if _version_key(e) == key)
+    stem, ext = _split_name(name)
+    m = _VERSION_SUFFIX.match(stem)
+    if m:
+        stem = m.group("stem")
+    tail = f"-v{n}" + (f".{ext}" if ext else "")
+    directory, sep, base = stem.rpartition("/")
+    room = min(
+        _SEGMENT_MAX_CHARS - len(tail),
+        connections_service.UPLOAD_PATH_MAX_CHARS - len(directory) - len(sep) - len(tail),
+    )
+    base = re.sub(r"[. ]+$", "", base[: max(room, 1)]) or "file"
+    return f"{directory}{sep}{base}{tail}"
+
+
+async def _earlier_saves(db: AsyncSession, conv: Conversation) -> list[str]:
+    """The names of this conversation's chat saves so far, auto or manual: the
+    `saved_files` of its replies. A save whose upload failed took no version."""
+    rows = (
+        await db.execute(
+            select(Finding.payload)
+            .join(Run, Run.id == Finding.run_id)
+            .where(Run.conversation_id == conv.id, Finding.schema_slug == "connected_write")
+        )
+    ).scalars()
+    names: list[str] = []
+    for payload in rows:
+        payload = payload or {}
+        if payload.get("saved_from") != "chat_save" or not payload.get("filename"):
+            continue
+        status = (payload.get("upload") or {}).get("status")
+        if status and status != "uploaded":
+            continue
+        names.append(str(payload["filename"]))
+    return names
+
+
+async def write_block(
+    db: AsyncSession,
+    *,
+    conv: Conversation,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID,
+    user_name: str,
+    run: Run,
+    target: connections_service.WriteTarget,
+    kind: str,
+    filename: str,
+    content: str,
+    version: bool,
+    auto: bool,
+    message: int,
+    fence: int | None,
+) -> dict:
+    """Save one block's bytes: the body of the Save button AND of autosave, so
+    the finding, the audit sidecar and the `saved_files` entry are identical.
+    `filename` is already safe and carries its extension; with `version` it
+    becomes the conversation's next `<stem>-v<N>.<ext>`."""
     data = content.encode("utf-8")
     if not data:
         raise HTTPException(422, "content is empty")
     if len(data) > MAX_CONNECTED_WRITE_CONTENT_BYTES:
         raise HTTPException(413, f"content is {len(data)} bytes, over the {MAX_CONNECTED_WRITE_CONTENT_BYTES} byte limit")
-
-    # The finding's run is the run of the part the block starts in, never a client choice.
-    run: Run | None = None
-    raw_run_id = msg.get("run_id")
-    if raw_run_id:
-        try:
-            run = await db.get(Run, uuid.UUID(str(raw_run_id)))
-        except ValueError:
-            run = None
-    if run is None or run.conversation_id != conv.id:
-        raise HTTPException(409, {"code": "no_run", "message": "This reply has no run to attribute a saved file to."})
+    safe_name = versioned_name(filename, await _earlier_saves(db, conv)) if version else filename
 
     from tret.engine.tools import _connected_write_content_type  # content type by extension
 
@@ -257,12 +388,16 @@ async def save_file(
             # (the default upload behaviour), never a refusal and never an overwrite.
             "conflict": "rename",
             "saved_from": "chat_save",
+            # Which block of which reply this is, so the chat can show it next to its Save button.
+            "message": message,
+            "fence": fence,
+            **({"auto": True} if auto else {}),
             "upload": None,
         },
         provenance={
             "model": run.model_used,
-            "saved_by_user": str(user.id),
-            "via": "POST /api/chat/{id}/files",
+            "saved_by_user": str(user_id),
+            "via": "autosave after the chat turn" if auto else "POST /api/chat/{id}/files",
             "retrieved_values": [],
             "document_ids": [],
         },
@@ -274,8 +409,9 @@ async def save_file(
     await db.commit()
 
     await _decide(
-        db, finding_id, "approve", "Saved by the member from the chat",
-        approver_id=user.id, approver_name=user.display_name, workspace_id=ctx.id, auto=True,
+        db, finding_id, "approve",
+        "Saved automatically after the chat turn" if auto else "Saved by the member from the chat",
+        approver_id=user_id, approver_name=user_name, workspace_id=workspace_id, auto=True,
     )
     saved = await db.get(Finding, finding_id, populate_existing=True)
     payload = saved.payload or {}
@@ -293,3 +429,143 @@ async def save_file(
         "audit_filename": audit.get("filename") if audit and not audit.get("error") else None,
         "error": upload.get("error"),
     }
+
+
+# ── autosave (cohort edition) ────────────────────────────────────────────────
+def _slugify(text: str, limit: int = 60) -> str:
+    """`slugify` of frontend/src/components/chat/deliverables.ts."""
+    text = re.sub(r"[`*_\[\]()]", "", text).lower()
+    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    return text[:limit].rstrip("-")
+
+
+def _html_title_slug(html: str) -> str:
+    m = re.search(r"<title[^>]*>([^<]{1,80})</title>", html, re.IGNORECASE)
+    return _slugify(m.group(1).strip()) if m else ""
+
+
+def _first_heading_slug(markdown: str) -> str:
+    in_fence = False
+    for raw in re.split(r"\r\n?|\n", markdown):
+        line = raw.rstrip()
+        if re.fullmatch(r"\s*```+\s*([\w+-]*)\s*", line):  # an opening or closing fence toggles
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"#{1,4}\s+(.*)$", line)
+        if m and (slug := _slugify(m.group(1))):
+            return slug
+    return ""
+
+
+def saveable_blocks(text: str) -> list[tuple[int, str, str]]:
+    """`[(fence_index, filename, body)]` for the saveable blocks of a reply, named
+    as the Save button names them (`saveableBlocks` in deliverables.ts): the HTML
+    title, or a markdown block's own first heading, else the reply's first
+    heading, else "deliverable"; a name used twice in one reply gets "-2", "-3"."""
+    reply_slug = _first_heading_slug(text)
+    used: dict[str, int] = {}
+    out: list[tuple[int, str, str]] = []
+    for fence in fenced_blocks(text):
+        saveable = SAVEABLE_FENCES.get(fence.lang)
+        if saveable is None:
+            continue
+        ext = saveable[0]
+        own = _html_title_slug(fence.body) if ext == "html" else _first_heading_slug(fence.body) if ext == "md" else ""
+        stem = own or reply_slug or "deliverable"
+        key = f"{stem}.{ext}"
+        used[key] = used.get(key, 0) + 1
+        n = used[key]
+        out.append((fence.index, key if n == 1 else f"{stem}-{n}.{ext}", fence.body))
+    return out
+
+
+def first_message_of_reply(messages: list[dict], last: int) -> int:
+    """Index of the first assistant message of the reply that message `last`
+    ends: the one block saves are addressed by (continuations join to it)."""
+    i = last
+    while i > 0 and (messages[i].get("continuation") or messages[i].get("role") != "assistant"):
+        i -= 1
+    return i
+
+
+async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[dict]:
+    """Save every saveable block of the reply that ends at message `last_message`
+    to the session's folder, as the next version of each. Never raises: a
+    failure is logged and nothing is recorded for it. Returns the save results
+    (for tests); an empty list whenever nothing was saved.
+
+    Cohort edition only, and only with the workspace's `autosave` guardrail on.
+    A reply cut off at the output limit waits: it is saved once, joined, when
+    the continuation that finishes it completes."""
+    saved: list[dict] = []
+    try:
+        async with get_session_factory()() as db:
+            conv = await db.get(Conversation, conversation_id)
+            if conv is None:
+                return saved
+            project = await db.get(Project, conv.project_id)
+            workspace = await db.get(Workspace, project.workspace_id) if project else None
+            if workspace is None:
+                return saved
+            settings = get_settings()
+            workspace_id = workspace.id
+            if resolve_edition(workspace.settings, settings.edition) != "cohort":
+                return saved
+            if not resolve_guardrails(settings, workspace.settings).autosave:
+                return saved
+            messages = conv.messages or []
+            if not 0 <= last_message < len(messages):
+                return saved
+            last = messages[last_message]
+            if last.get("role") != "assistant" or last.get("status") != "completed":
+                return saved
+            if last.get("truncated") or last.get("stop_reason") == "max_tokens":
+                return saved
+            first = first_message_of_reply(messages, last_message)
+            joined = joined_message(messages, first)
+            if joined is None:
+                return saved
+            text, origins = joined
+            blocks = saveable_blocks(text)
+            if not blocks:
+                return saved
+            resolved, _reason = await _targets_for(db, workspace_id, conv)
+            if not resolved:
+                return saved
+            target, kind = resolved[0]
+            fences = {f.index: f for f in fenced_blocks(text)}
+            for index, name, body in blocks:
+                try:
+                    run = await _run_of_message(db, conv, messages[origin_message(origins, fences[index].start)])
+                    if run is None or run.created_by is None:
+                        continue
+                    user = await db.get(User, run.created_by)
+                    if user is None:
+                        continue
+                    saved.append(
+                        await write_block(
+                            db,
+                            conv=conv,
+                            workspace_id=workspace_id,
+                            user_id=user.id,
+                            user_name=user.display_name,
+                            run=run,
+                            target=target,
+                            kind=kind,
+                            filename=connections_service.safe_upload_path(name),
+                            content=body,
+                            version=True,
+                            auto=True,
+                            message=first,
+                            fence=index,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - one block never stops the others, nor the turn
+                    log.exception("autosave of block %s of conversation %s failed", index, conversation_id)
+                    await db.rollback()
+                    await db.refresh(conv)  # a rollback expires it
+    except Exception:  # noqa: BLE001 - autosave never fails the turn
+        log.exception("autosave of conversation %s failed", conversation_id)
+    return saved

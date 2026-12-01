@@ -1745,6 +1745,11 @@ export interface ChatSavedFile {
   status: string
   sha256: string | null
   audit_filename: string | null
+  /** Cohort autosave: saved without a click, as the next version of its name. */
+  auto?: boolean
+  /** The reply's first message and the block's index among all its fences. */
+  message?: number | null
+  fence?: number | null
 }
 
 /** A OneDrive/SharePoint folder attached to a conversation (Tret Learning
