@@ -26,7 +26,11 @@ import '../components/chat/chat-thread.css'
 import { DelegatedWork, DelegatedWorkDisclosure } from '../components/chat/DelegatedWork'
 import { DocumentPaneLayout } from '../components/chat/documentPaneContext'
 import { ModelLabel, PriorityMenu } from '../components/chat/PriorityMenu'
+import { SessionPanel } from '../components/chat/SessionPanel'
 import { SessionRail } from '../components/chat/SessionRail'
+import { formatCredits, formatGrams } from '../components/chat/sessionTotals'
+import { modelDisplayName } from '../components/chat/modelNames'
+import { liveSteps, toolLabel } from '../components/chat/toolLabels'
 import { defaultSessionFolders } from '../components/chat/defaultFolders'
 import {
   ComposerPlusMenu,
@@ -96,6 +100,11 @@ const EXAMPLE_PROMPTS = [
 ]
 
 /** `active_run_id` from a 409 "reply still in progress" refusal, else null. */
+/** Cohort: when to refetch the conversation after a reply lands, to pick up files
+ *  the server autosaved after the turn ended. */
+const AUTOSAVE_REFETCH_DELAYS_MS = [4000, 12000]
+const SUMMARY_PANEL_STORAGE_KEY = 'tret.chat.summaryPanel'
+
 function activeRunIdOf409(error: unknown): string | null {
   if (!(error instanceof ApiError) || error.status !== 409) return null
   const body = error.body as { active_run_id?: unknown } | undefined
@@ -301,6 +310,26 @@ export function Chat() {
 
   const stream = useRunStream(pending?.runId ?? null)
 
+  // Cohort "Session summary" panel: open/closed is remembered per browser.
+  const [summaryOpen, setSummaryOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SUMMARY_PANEL_STORAGE_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  const toggleSummary = () =>
+    setSummaryOpen((open) => {
+      try {
+        localStorage.setItem(SUMMARY_PANEL_STORAGE_KEY, open ? '0' : '1')
+      } catch {
+        // storage blocked: the panel still toggles for this visit
+      }
+      return !open
+    })
+  // Set the moment a turn's reply lands (cohort); drives the late refetches below.
+  const [settled, setSettled] = useState<{ conversationId: string } | null>(null)
+
   // While a turn is in flight, poll the conversation until the assistant
   // message for that run is appended server-side. Manual interval (not
   // refetchInterval) so polling continues even in unfocused/background tabs.
@@ -320,10 +349,24 @@ export function Chat() {
     )
     if (landed) {
       setPending(null)
+      if (cohort) setSettled({ conversationId: pending.conversationId })
       queryClient.invalidateQueries({ queryKey: ['conversations'] })
       queryClient.invalidateQueries({ queryKey: ['runs'] })
     }
-  }, [conversationQuery.data, pending, queryClient])
+  }, [conversationQuery.data, pending, queryClient, cohort])
+
+  // Cohort autosave runs on the server just after a turn ends, so its saved-file
+  // chips only appear on a later refetch: look again ~4 s and ~12 s after the
+  // reply landed. Timers are cancelled on unmount or when the session changes.
+  useEffect(() => {
+    if (!settled || settled.conversationId !== selectedId) return
+    const timers = AUTOSAVE_REFETCH_DELAYS_MS.map((ms) =>
+      window.setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: ['conversation', settled.conversationId] })
+      }, ms),
+    )
+    return () => timers.forEach((t) => window.clearTimeout(t))
+  }, [settled, selectedId, queryClient])
 
   // Resume after a reload (or after returning to a conversation whose reply is
   // still being generated): the server reports its live run, so re-subscribe.
@@ -637,6 +680,17 @@ export function Chat() {
           <div className="chat-topbar-title">
             {conversation?.title ?? (isLanding ? wording.newChat : 'tret')}
           </div>
+          {cohort && !isLanding && (
+            <button
+              type="button"
+              className="session-summary-btn"
+              aria-pressed={summaryOpen}
+              onClick={toggleSummary}
+              title="Credits, emissions and context for the whole session"
+            >
+              Session summary
+            </button>
+          )}
           <button className="icon-btn" title={wording.newChat} onClick={startNewChat} aria-label={wording.newChat}>
             <PlusIcon />
           </button>
@@ -665,6 +719,8 @@ export function Chat() {
             error={createError}
           />
         ) : (
+          <div className={cohort ? 'chat-with-panel' : 'chat-main-fill'} style={cohort ? undefined : { display: 'contents' }}>
+          <div className={cohort ? 'chat-body-col' : undefined} style={cohort ? undefined : { display: 'contents' }}>
           <FolderChooserProvider value={openSavePicker}>
             <Thread
               messages={messages}
@@ -678,6 +734,9 @@ export function Chat() {
               conversationId={selectedId}
               onContinue={() => void send(CONTINUE_PROMPT, 'continue')}
               canContinue={!inFlight && !sendLock.held}
+              onStop={pendingRunId ? () => cancelMutation.mutate(pendingRunId) : undefined}
+              stopping={stopping}
+              models={modelsQuery.data ?? []}
             />
             <div className="chat-composer-dock">
               <div className="chat-column">
@@ -725,6 +784,15 @@ export function Chat() {
               }}
             />
           </FolderChooserProvider>
+          </div>
+          {cohort && summaryOpen && (
+            <SessionPanel
+              messages={messages}
+              models={modelsQuery.data ?? []}
+              onClose={toggleSummary}
+            />
+          )}
+          </div>
         )}
       </div>
     </DocumentPaneLayout>
@@ -857,6 +925,9 @@ function Thread({
   conversationId,
   onContinue,
   canContinue,
+  onStop,
+  stopping,
+  models,
 }: {
   wording: ChatWording
   /** Changes when the open session changes: the view re-sticks to the bottom. */
@@ -865,6 +936,10 @@ function Thread({
   /** R01: sends the Continue prompt. */
   onContinue: () => void
   canContinue: boolean
+  /** Cohort progress strip's Stop: the same handler the composer uses. */
+  onStop?: () => void
+  stopping?: boolean
+  models: ModelInfo[]
   messages: ChatMessage[]
   loading: boolean
   /** A failed fetch of the conversation. An empty thread and an unreachable one
@@ -995,11 +1070,14 @@ function Thread({
               conversationId={conversationId}
               onContinue={itemNo === lastAssistantItem && !live ? onContinue : undefined}
               canContinue={canContinue}
+              models={models}
             />
           ),
         )}
 
-        {live && !liveRunHasLanded && <LiveTurn runId={live.runId} stream={live.stream} />}
+        {live && !liveRunHasLanded && (
+          <LiveTurn runId={live.runId} stream={live.stream} onStop={onStop} stopping={stopping} />
+        )}
       </div>
     </div>
     {showJump && (
@@ -1024,7 +1102,9 @@ function AssistantTurn({
   conversationId,
   onContinue,
   canContinue,
+  models,
 }: {
+  models: ModelInfo[]
   /** One reply: its first message and the continuation replies joined to it. */
   turn: DisplayTurn
   conversationId: string | null
@@ -1033,6 +1113,7 @@ function AssistantTurn({
   canContinue?: boolean
 }) {
   const navigate = useNavigate()
+  const cohort = useEdition() === 'cohort'
   const { parts } = turn
   const last = parts[parts.length - 1]
   // One document for the whole reply, so a code block cut mid-fence renders
@@ -1058,7 +1139,7 @@ function AssistantTurn({
                       title={message.run_id ? 'View the run for this turn' : undefined}
                       onClick={() => message.run_id && navigate(`/runs/${message.run_id}`)}
                     >
-                      <GearIcon /> {a.tool}
+                      <GearIcon /> {cohort ? toolLabel(a.tool) : a.tool}
                       {a.summary && <span style={{ opacity: 0.65 }}> · {a.summary}</span>}
                     </button>
                   ))}
@@ -1105,7 +1186,9 @@ function AssistantTurn({
             <div key={p} className="chat-turn-part">
               <TurnResults runId={message.run_id} activity={message.activity ?? []} />
 
-              {hasFootprint ? (
+              {hasFootprint && cohort ? (
+                <CohortReplyChips message={message} models={models} />
+              ) : hasFootprint ? (
                 <details className="chat-footprint">
                   <summary>
                     <ChevronIcon />
@@ -1130,7 +1213,7 @@ function AssistantTurn({
               <SavedFileChips files={message.saved_files} />
               <ChecksBar message={message} />
 
-              {message.run_id && (
+              {message.run_id && !(cohort && hasFootprint) && (
                 <div className="chat-turn-footer">
                   <Link to={`/runs/${message.run_id}`} className="chat-viewrun">
                     view run
@@ -1142,6 +1225,61 @@ function AssistantTurn({
         })}
       </div>
     </div>
+  )
+}
+
+/** Cohort reply footer: a few quiet chips (model, credits, CO₂e) and a Details
+ *  toggle that opens the full footprint. One row per part keeps a continued
+ *  reply's per-part cost honest. */
+function CohortReplyChips({ message, models }: { message: ChatMessage; models: ModelInfo[] }) {
+  const [open, setOpen] = useState(false)
+  const failed = message.status && message.status !== 'completed'
+  const co2eRange =
+    message.co2e_g_low !== null &&
+    message.co2e_g_low !== undefined &&
+    message.co2e_g_high !== null &&
+    message.co2e_g_high !== undefined
+      ? `Estimate, range ${formatGrams(message.co2e_g_low)} to ${formatGrams(message.co2e_g_high)} CO₂e`
+      : 'Estimate from token counts, never measured'
+  return (
+    <>
+      <div className="reply-chips">
+        {failed && <span className="reply-chip err">{message.status}</span>}
+        {message.model_used && (
+          <span className="reply-chip" title={message.model_used}>
+            {modelDisplayName(message.model_used, models)}
+          </span>
+        )}
+        <span className="reply-chip" title="Exact: per-token list prices are published.">
+          {formatCredits(message.cost_usd ?? 0)} credits
+        </span>
+        {message.co2e_g !== null && message.co2e_g !== undefined && (
+          <span className="reply-chip" title={co2eRange}>
+            {formatGrams(message.co2e_g)} CO₂e
+          </span>
+        )}
+        <button
+          type="button"
+          className="reply-chip"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          Details
+        </button>
+      </div>
+      {open && (
+        <div className="reply-details">
+          <FootprintDetail message={message} />
+          {message.run_id && (
+            <div className="chat-turn-footer">
+              <Link to={`/runs/${message.run_id}`} className="chat-viewrun">
+                view run
+              </Link>
+            </div>
+          )}
+        </div>
+      )}
+    </>
   )
 }
 
@@ -1252,8 +1390,19 @@ function FootprintDetail({ message }: { message: ChatMessage }) {
   )
 }
 
-function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof useRunStream> }) {
+function LiveTurn({
+  runId,
+  stream,
+  onStop,
+  stopping,
+}: {
+  runId: string
+  stream: ReturnType<typeof useRunStream>
+  onStop?: () => void
+  stopping?: boolean
+}) {
   const navigate = useNavigate()
+  const cohort = useEdition() === 'cohort'
   const toolCalls = stream.items.filter((i) => i.kind === 'tool_call')
   const finalizing = stream.done
   const usage = stream.usage
@@ -1264,7 +1413,10 @@ function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof 
     <div className="chat-turn assistant">
       <AssistantAvatar />
       <div className="chat-assistant-body">
-        {toolCalls.length > 0 && (
+        {cohort && (
+          <WorkStrip stream={stream} onStop={onStop} stopping={stopping} />
+        )}
+        {!cohort && toolCalls.length > 0 && (
           <div className="chat-pills">
             {toolCalls.map((tc, i) => (
               <button
@@ -1317,6 +1469,7 @@ function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof 
           </div>
         )}
         <div className="chat-turn-footer">
+          {(!cohort || reconnecting || disconnected) && (
           <span className={reconnecting || !disconnected ? 'pulse' : undefined}>
             {reconnecting
               ? 'reconnecting'
@@ -1326,22 +1479,72 @@ function LiveTurn({ runId, stream }: { runId: string; stream: ReturnType<typeof 
                   ? 'finalizing'
                   : 'streaming'}
           </span>
-          {usage && (
+          )}
+          {!cohort && usage && (
             <span
               title={`cache ${formatTokens(usage.cache_read_tokens)} read / ${formatTokens(usage.cache_write_tokens)} write`}
             >
               {formatTokens(usage.input_tokens)} in / {formatTokens(usage.output_tokens)} out
             </span>
           )}
-          {usage && <span>{formatCost(usage.cost_usd)}</span>}
+          {!cohort && usage && <span>{formatCost(usage.cost_usd)}</span>}
           {/* Rendered unconditionally: the ticker holds its own width and shows
               em-dashes until the first usage frame, so the footer never reflows. */}
-          <LiveFootprint usage={usage} />
-          <Link to={`/runs/${runId}`} className="chat-viewrun">
-            view run
-          </Link>
+          {!cohort && <LiveFootprint usage={usage} />}
+          {!cohort && (
+            <Link to={`/runs/${runId}`} className="chat-viewrun">
+              view run
+            </Link>
+          )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/** Cohort progress strip while Tret works: one status line (step, credits so
+ *  far, Stop) and a plain-words steps line. No estimate of how many steps are
+ *  left, because there is no honest one. */
+function WorkStrip({
+  stream,
+  onStop,
+  stopping,
+}: {
+  stream: ReturnType<typeof useRunStream>
+  onStop?: () => void
+  stopping?: boolean
+}) {
+  const calls = stream.items.filter((i) => i.kind === 'tool_call')
+  const resultIds = new Set(stream.items.flatMap((i) => (i.kind === 'tool_result' ? [i.id] : [])))
+  const { segments, trimmed } = liveSteps(
+    calls.map((c) => ({ id: c.id, tool: c.tool, done: resultIds.has(c.id) })),
+  )
+  const cost = stream.usage?.cost_usd
+  return (
+    <div className="work-strip" role="status">
+      <div className="work-strip-line">
+        <span className="grow">
+          Working
+          {calls.length > 0 && <> · step {calls.length}</>}
+          {cost !== undefined && <> · {formatCredits(cost)} credits so far</>}
+        </span>
+        {onStop && (
+          <button type="button" className="work-strip-stop" onClick={onStop} disabled={stopping}>
+            {stopping ? 'Stopping…' : 'Stop'}
+          </button>
+        )}
+      </div>
+      {segments.length > 0 && (
+        <div className="work-strip-steps">
+          {trimmed && '… · '}
+          {segments.map((seg, i) => (
+            <span key={i}>
+              {i > 0 && ' · '}
+              {seg.done ? `✓ ${seg.text}` : <b>{seg.text}</b>}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -1625,7 +1828,7 @@ function Composer({
             <div className="chat-inputbar">
               {plusMenu}
               <span className="chat-inputbar-spacer" />
-              <ModelLabel lastModel={lastModel} policy={policy} />
+              <ModelLabel lastModel={lastModel} policy={policy} models={models} />
               <PriorityMenu objective={objective} onChange={onObjectiveChange} />
               {sendButtons}
             </div>

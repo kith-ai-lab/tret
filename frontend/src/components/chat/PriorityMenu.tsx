@@ -5,7 +5,7 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react'
 
 import type { ModelPolicy } from '../../api/client'
-import { shortModelName } from '../shared/RoutingBadge'
+import { modelDisplayName } from './modelNames'
 import './chat-thread.css'
 import './session-folders.css'
 
@@ -144,15 +144,23 @@ export function PriorityMenu({
  *  the model that answered the latest reply in this session, else "Auto" (a
  *  new session, before the router has picked anything). It never guesses the
  *  next pick: the router decides that per message. */
-export function ModelLabel({ lastModel, policy }: { lastModel?: string | null; policy?: ModelPolicy }) {
+export function ModelLabel({
+  lastModel,
+  policy,
+  models,
+}: {
+  lastModel?: string | null
+  policy?: ModelPolicy
+  models?: readonly { id: string; display_name?: string | null }[]
+}) {
   const pinned = policy?.mode === 'pinned' && policy.model ? policy.model : null
   let label: string
   let tip: string
   if (pinned) {
-    label = shortModelName(pinned)
+    label = modelDisplayName(pinned, models)
     tip = `This session always uses ${pinned}.`
   } else if (lastModel) {
-    label = shortModelName(lastModel)
+    label = modelDisplayName(lastModel, models)
     tip = `The last reply used ${lastModel}. Tret picks the model for each message to suit your Priority, so the next one may differ.`
   } else {
     label = 'Auto'
