@@ -4,12 +4,14 @@ Two endpoints under a conversation, used by the "Save to folder" button on an
 HTML deliverable:
 
   GET  /api/chat/{id}/write-targets   where a file from this session may be saved
-  POST /api/chat/{id}/files           save an assistant message's HTML block as `<filename>` there
+  POST /api/chat/{id}/files           save an assistant message's block (HTML, md, csv, json, txt) there
 
 A save is NOT a parallel upload path. It records the same `connected_write`
 Finding the `propose_connected_write` tool records (create-only into the
 target's `tret/` folder, sha256 of the bytes, audit sidecar) and runs it through
-the same `_decide` -> `_upload_connected_write` pipeline. The bytes are never
+the same `_decide` -> `_upload_connected_write` pipeline. A name already in the
+folder is not an error: the upload is renamed (a second file next to the first),
+and the response names the file actually written. The bytes are never
 client-supplied: the server reads them from the named assistant message (an HTML
 block, or the whole reply) and attributes them to that message's own run, so a
 member cannot forge a model's provenance onto content they wrote. The requesting
@@ -21,6 +23,7 @@ never counts as quality evidence about the model that wrote it.
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -29,7 +32,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.api.auth import current_user
 from tret.api.findings import _decide
-from tret.api.chat_preview import html_blocks
+from tret.api.chat_preview import (
+    SAVEABLE_FENCES,
+    fenced_blocks,
+    joined_message,
+    origin_message,
+)
 from tret.api.workspace import (
     WorkspaceContext,
     current_workspace,
@@ -56,11 +64,43 @@ class SaveFileBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     filename: str = Field(min_length=1, max_length=400)
-    # Index into the conversation's messages (an assistant message), and the
-    # 0-based HTML block within it (null = the whole message content).
+    # Index into the conversation's messages (an assistant message, the first of
+    # a continued reply), and which part of it to save: `block` = the 0-based
+    # HTML block (older clients), `fence` = the 0-based fenced block of ANY
+    # saveable language (md/csv/json/txt/html; the extension and content type
+    # follow its language), neither = the whole message content.
     message: int = Field(ge=0)
     block: int | None = Field(default=None, ge=0)
+    fence: int | None = Field(default=None, ge=0)
     target_slug: str | None = None
+
+
+# Extensions that mean the same thing: a name already ending in one of a
+# group does not get another appended (`x.htm` stays, never `x.htm.html`).
+_SEGMENT_MAX_CHARS = 200  # `safe_upload_filename`'s per-name limit
+_EXTENSION_GROUPS = (("html", "htm"), ("md", "markdown"), ("txt", "text"))
+
+
+def _with_extension(name: str, ext: str) -> str:
+    """`name` ending in `.ext` (or an equivalent extension), appended otherwise.
+
+    The result still respects `safe_upload_path`'s length limit: the stem is
+    trimmed, never the extension."""
+    equivalents = next((g for g in _EXTENSION_GROUPS if ext in g), (ext,))
+    lowered = name.lower()
+    if any(lowered.endswith(f".{e}") for e in equivalents):
+        return name
+    suffix = f".{ext}"
+    directory, sep, base = name.rpartition("/")
+    # Two limits: 200 chars per segment (`safe_upload_filename`), 400 for the path.
+    room = min(
+        _SEGMENT_MAX_CHARS - len(suffix),
+        connections_service.UPLOAD_PATH_MAX_CHARS - len(directory) - len(sep) - len(suffix),
+    )
+    base = base[: max(room, 1)]
+    # Trimming can leave trailing dots/spaces, which `safe_upload_path` refuses.
+    base = re.sub(r"[. ]+$", "", base) or "file"
+    return f"{directory}{sep}{base}{suffix}"
 
 
 async def _conversation(db: AsyncSession, ctx: WorkspaceContext, conversation_id: uuid.UUID) -> Conversation:
@@ -142,24 +182,42 @@ async def save_file(
 
     # The bytes come from the stored message, never from the request.
     messages = conv.messages or []
-    if body.message >= len(messages) or messages[body.message].get("role") != "assistant":
+    joined = joined_message(messages, body.message)
+    if joined is None:
         raise HTTPException(404, "Message not found")
-    msg = messages[body.message]
-    text = msg.get("content") or ""
-    if body.block is None:
+    text, origins = joined
+    # Which part of a continued reply the saved block starts in; that part's
+    # run is credited. Stays the first message for a whole-reply save.
+    origin = origins[0][1]
+    if body.block is not None and body.fence is not None:
+        raise HTTPException(422, "send either `block` or `fence`, not both")
+    if body.fence is not None:
+        fences = fenced_blocks(text)
+        if body.fence >= len(fences):
+            raise HTTPException(404, "Block not found")
+        fence = fences[body.fence]
+        saveable = SAVEABLE_FENCES.get(fence.lang)
+        if saveable is None:
+            raise HTTPException(422, f"A '{fence.lang or 'plain'}' block cannot be saved as a file")
+        safe_name = _with_extension(safe_name, saveable[0])
+        content = fence.body
+        origin = origin_message(origins, fence.start)
+    elif body.block is None:
         content = text
     else:
-        blocks = html_blocks(text)
+        blocks = [f for f in fenced_blocks(text) if f.lang in ("html", "htm")]
         if body.block >= len(blocks):
             raise HTTPException(404, "HTML block not found")
-        content = blocks[body.block]
+        content = blocks[body.block].body
+        origin = origin_message(origins, blocks[body.block].start)
+    msg = messages[origin]
     data = content.encode("utf-8")
     if not data:
         raise HTTPException(422, "content is empty")
     if len(data) > MAX_CONNECTED_WRITE_CONTENT_BYTES:
         raise HTTPException(413, f"content is {len(data)} bytes, over the {MAX_CONNECTED_WRITE_CONTENT_BYTES} byte limit")
 
-    # The finding's run is the message's own run, never a client choice.
+    # The finding's run is the run of the part the block starts in, never a client choice.
     run: Run | None = None
     raw_run_id = msg.get("run_id")
     if raw_run_id:
@@ -195,7 +253,9 @@ async def save_file(
                 if kind == "session"
                 else {}
             ),
-            "conflict": "fail",
+            # A name already taken gets a renamed second file next to it
+            # (the default upload behaviour), never a refusal and never an overwrite.
+            "conflict": "rename",
             "saved_from": "chat_save",
             "upload": None,
         },
@@ -224,7 +284,9 @@ async def save_file(
     return {
         "finding_id": str(finding_id),
         "status": "uploaded" if upload.get("status") == "uploaded" else "failed",
-        "filename": safe_name,
+        # The name actually written: a rename can differ from the one asked for.
+        "filename": (upload.get("path") or "").rpartition("/")[2] or safe_name,
+        "requested_filename": safe_name,
         "path": upload.get("path"),
         "web_url": upload.get("web_url"),
         "sha256": upload.get("sha256") or sha,

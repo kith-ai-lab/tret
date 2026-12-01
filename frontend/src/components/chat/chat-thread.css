@@ -465,3 +465,16 @@
   border: none;
   border-radius: 0;
 }
+
+/* ── plain-text file blocks (md / csv / json / text) and Save all ── */
+.deliverable-block .md-pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.save-all {
+  margin: 8px 0 0;
+  padding: 0;
+  border: none;
+}

@@ -275,6 +275,12 @@ def upgrade_seeded_loop_config(
     return current if changed else None
 
 
+# The cohort chat harness's web tools are offered once per workspace: this
+# `Workspace.settings` flag marks that they were, so removing them sticks.
+CHAT_WEB_TOOLS = ("web_search", "fetch_url")
+CHAT_WEB_TOOLS_SEEDED_KEY = "chat_web_tools_seeded"
+
+
 async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
     """The conversational front door. Every workspace gets exactly one, and
     by default it is linked to every pack installed in its workspace (see
@@ -320,10 +326,28 @@ async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
         # Learning round: new tools are appended (never removed) to an existing
         # chat harness, the cohort ones only in a cohort workspace.
         ws_for_tools = await db.get(Workspace, workspace_id)
-        wanted = ["draft_file", *cohort_tool_names(ws_for_tools.settings if ws_for_tools else None)]
+        # The web tools are backfilled once per workspace below (marker), so an
+        # admin who removes them keeps them off; the other cohort tools stay as-is.
+        wanted = [
+            "draft_file",
+            *(
+                n
+                for n in cohort_tool_names(ws_for_tools.settings if ws_for_tools else None)
+                if n not in CHAT_WEB_TOOLS
+            ),
+        ]
         missing_new = [n for n in wanted if n not in (chat_harness.tool_names or [])]
         if missing_new:
             chat_harness.tool_names = [*(chat_harness.tool_names or []), *missing_new]
+        if (
+            ws_for_tools is not None
+            and not (ws_for_tools.settings or {}).get(CHAT_WEB_TOOLS_SEEDED_KEY)
+            and cohort_tool_names(ws_for_tools.settings)
+        ):
+            missing_web = [n for n in CHAT_WEB_TOOLS if n not in (chat_harness.tool_names or [])]
+            if missing_web:
+                chat_harness.tool_names = [*(chat_harness.tool_names or []), *missing_web]
+            ws_for_tools.settings = {**(ws_for_tools.settings or {}), CHAT_WEB_TOOLS_SEEDED_KEY: True}
         if "run_method" not in (chat_harness.tool_names or []):
             chat_harness.tool_names = [*chat_harness.tool_names, "run_method"]
         # `delegate_parallel` rides along with `run_harness_task`, never on its
@@ -424,6 +448,8 @@ async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
             **(workspace.settings or {}),
             BATCH_TOOLS_SEEDED_KEY: True,
             BATCH_COMPARE_SEEDED_KEY: True,
+            # A cohort seed lists the web tools, so they count as offered.
+            **({CHAT_WEB_TOOLS_SEEDED_KEY: True} if cohort_tool_names(workspace.settings) else {}),
         }
 
 

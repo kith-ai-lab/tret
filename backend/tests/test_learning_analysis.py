@@ -462,11 +462,20 @@ async def test_bwrap_runs_the_lane_end_to_end(lane_on):
 def test_lane_and_tool_gating_helpers(monkeypatch):
     monkeypatch.setenv("TRET_UNVETTED_ANALYSIS", "true")
     get_settings.cache_clear()
-    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == ["import_table", "run_analysis"]
+    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == [
+        "import_table",
+        "web_search",
+        "fetch_url",
+        "run_analysis",
+    ]
     assert analysis_service.cohort_tool_names({"edition": "standard"}) == []
     monkeypatch.setenv("TRET_UNVETTED_ANALYSIS", "false")
     get_settings.cache_clear()
-    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == ["import_table"]
+    assert analysis_service.cohort_tool_names({"edition": "cohort"}) == [
+        "import_table",
+        "web_search",
+        "fetch_url",
+    ]
     assert not analysis_service.lane_enabled({"edition": "cohort"})
     get_settings.cache_clear()
 

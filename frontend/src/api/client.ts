@@ -1648,6 +1648,9 @@ export interface ChatMessage {
   ts: string
   // User-only: the documents attached to that turn (absent when none).
   attachments?: ChatAttachment[]
+  // Set on the "Continue" prompt and on the reply it produced: that reply is
+  // the rest of the cut-off one before it, shown joined to it.
+  continuation?: boolean
   // Assistant-only fields, stamped when the turn's run finishes. Same shape as
   // a run summary/detail (RunSummary/RunDetail) so a chat turn is as legible
   // as the run behind it — nullable fields are null (never 0) when the turn
@@ -1773,6 +1776,8 @@ export interface ConversationSummary {
   folders?: SessionFolder[]
   /** Session group (R21); null/absent = ungrouped. */
   group_id?: string | null
+  /** The member who started it; absent on a server predating the field. */
+  created_by?: string | null
   /** Set when archived (R22); null/absent = active. */
   archived_at?: string | null
 }
@@ -5434,7 +5439,10 @@ export const api = {
       method: 'POST',
       body: {
         harness_id: harnessId ?? null,
-        ...(folders && folders.length > 0 ? { folders } : {}),
+        // Sent whenever the caller has a list, even empty: [] means "no
+        // folders" (omitting it would let the server inherit the user's last
+        // session's folders). Omit only to take the server default.
+        ...(folders ? { folders } : {}),
       },
     }),
   // Replaces the whole list ([] clears). Returns the full conversation.
@@ -5444,7 +5452,13 @@ export const api = {
   sendChatMessage: (
     id: string,
     text: string,
-    overrides: { model_override?: string; objective?: string; document_ids?: string[] } = {},
+    overrides: {
+      model_override?: string
+      objective?: string
+      document_ids?: string[]
+      /** The Continue button: this turn finishes the previous, cut-off reply. */
+      continuation?: boolean
+    } = {},
   ) =>
     request<{ run_id: string; conversation_id: string }>(`/chat/${id}/messages`, {
       method: 'POST',
@@ -5453,6 +5467,7 @@ export const api = {
         ...overrides,
         // Sent only when there is something to attach.
         document_ids: overrides.document_ids?.length ? overrides.document_ids : undefined,
+        continuation: overrides.continuation ? true : undefined,
       },
     }),
 
@@ -6122,7 +6137,9 @@ export interface ChatWriteTargets {
 export interface SaveFileResult {
   finding_id: string
   status: 'uploaded' | 'failed'
+  /** The name actually written: a rename (the name was taken) can differ from the one asked for. */
   filename: string
+  requested_filename?: string
   path: string | null
   web_url: string | null
   sha256: string | null
@@ -6147,7 +6164,15 @@ export const chatFilesApi = {
     request<ChatWriteTargets>(`/chat/${encodeURIComponent(conversationId)}/write-targets`),
   saveFile: (
     conversationId: string,
-    body: { filename: string; message: number; block: number | null; target_slug?: string },
+    // `fence` = index among ALL fenced blocks of the reply (any saveable language);
+    // `block` = the html-only index older clients send; neither = the whole message.
+    body: {
+      filename: string
+      message: number
+      block?: number | null
+      fence?: number
+      target_slug?: string
+    },
   ) =>
     request<SaveFileResult>(`/chat/${encodeURIComponent(conversationId)}/files`, {
       method: 'POST',

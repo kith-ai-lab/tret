@@ -117,7 +117,10 @@ def cohort_tool_names(workspace_settings: dict | None) -> list[str]:
     (for workspace.py's chat-harness seeding to call)."""
     if not is_cohort(workspace_settings):
         return []
-    names = ["import_table"]
+    # Web tools: the cohort chat harness is where members research; the
+    # deployment switch and the member `web_research` guardrail still withhold
+    # them at run time.
+    names = ["import_table", "web_search", "fetch_url"]
     if lane_enabled(workspace_settings):
         names.append("run_analysis")
     return names
