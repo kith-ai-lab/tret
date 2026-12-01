@@ -1,3 +1,5 @@
+import { teamsFetch } from '../../teams/session'
+
 /** Download one export of a deliverable.
  *
  *  Fetch first, save only on success: a plain `<a href download>` hands the
@@ -37,7 +39,7 @@ export async function downloadDeliverable(
   extension: string,
   opts: { includeDraft?: boolean; theme?: ExportTheme; accent?: string } = {},
 ): Promise<void> {
-  const res = await fetch(deliverableExportUrl(slug, format, opts), { credentials: 'include' })
+  const res = await teamsFetch(deliverableExportUrl(slug, format, opts), { credentials: 'include' })
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`
     try {

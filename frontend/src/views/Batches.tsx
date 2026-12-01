@@ -43,6 +43,7 @@ import { MarkdownDoc } from '../components/shared/MarkdownDoc'
 import { Modal } from '../components/shared/Modal'
 import { QueryError } from '../components/shared/MonoTable'
 import { StatusBadge } from '../components/shared/StatusBadge'
+import { DownloadLink } from '../teams/DownloadLink'
 
 const POLL_MS = 5000
 const CSV_HEADER =
@@ -920,9 +921,9 @@ function BatchDetail({ id }: { id: string }) {
           Preview records
         </button>
         {targets.some((t) => t.written_files.length > 0) && (
-          <a className="btn" href={api.batchArchiveUrl(id)} download>
+          <DownloadLink className="btn" href={api.batchArchiveUrl(id)} download>
             Download all files (.zip)
-          </a>
+          </DownloadLink>
         )}
         <button className="btn" aria-haspopup="dialog" onClick={() => setSharing(true)}>
           Share
@@ -942,9 +943,9 @@ function BatchDetail({ id }: { id: string }) {
                 {safeHref(f.web_url) ? (
                   <ExtLink url={f.web_url}>{f.name}</ExtLink>
                 ) : f.document_id ? (
-                  <a href={api.batchRecordUrl(c.id, f.name)} download={f.name}>
+                  <DownloadLink href={api.batchRecordUrl(c.id, f.name)} download={f.name}>
                     {f.name}
-                  </a>
+                  </DownloadLink>
                 ) : (
                   f.name
                 )}{' '}

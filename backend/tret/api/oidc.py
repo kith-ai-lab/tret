@@ -474,6 +474,6 @@ async def oidc_callback(
     )
 
     response = RedirectResponse(next_path, status_code=302)
-    _issue_session(response, user, wid=wid)
+    _issue_session(response, user, wid=wid, request=request)
     response.delete_cookie(SID_COOKIE, path="/api/auth/oidc")
     return response

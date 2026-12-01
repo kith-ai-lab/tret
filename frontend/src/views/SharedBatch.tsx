@@ -11,6 +11,7 @@ import { formatDateTime } from '../components/shared/format'
 import { ROLE_RANK } from '../components/shared/Lessons'
 import { QueryError } from '../components/shared/MonoTable'
 import { StatusBadge } from '../components/shared/StatusBadge'
+import { DownloadLink } from '../teams/DownloadLink'
 
 function sharer(p: { email: string; name?: string | null } | null): string {
   if (!p) return 'someone'
@@ -172,9 +173,9 @@ export function SharedBatch() {
 
       <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 14, alignItems: 'center' }}>
         {b.file_count > 0 && (
-          <a className="btn" href={api.sharedBatchArchiveUrl(id)} download>
+          <DownloadLink className="btn" href={api.sharedBatchArchiveUrl(id)} download>
             Download all files (.zip)
-          </a>
+          </DownloadLink>
         )}
         {canApprove && b.file_count > 0 && (
           <button className="btn" disabled={busy} onClick={() => void copy()}>
@@ -267,14 +268,14 @@ export function SharedBatch() {
                               {f.filename.split('/').pop()}
                             </button>{' '}
                             <span className="fine-print">{f.byte_size.toLocaleString('en-US')} B</span>{' '}
-                            <a
+                            <DownloadLink
                               className="fine-print"
                               href={api.sharedBatchFileUrl(id, t.id, f.filename, { download: true })}
                               download={f.filename.split('/').pop()}
                               aria-label={`Download ${f.filename}`}
                             >
                               Download
-                            </a>
+                            </DownloadLink>
                           </li>
                         ))}
                       </ul>

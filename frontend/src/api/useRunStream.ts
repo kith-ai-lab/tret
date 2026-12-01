@@ -26,6 +26,7 @@
 import { useEffect, useRef, useState } from 'react'
 
 import type { ContextComposition, RoutingDecision } from './client'
+import { openRunEventSource } from './fetchEventSource'
 
 export interface ToolCallItem {
   kind: 'tool_call'
@@ -247,7 +248,7 @@ export function useRunStream(runId: string | null): RunStreamState {
     }
     setState(initialState)
     silentReconnects.current = 0
-    const es = new EventSource(`/api/runs/${runId}/events`)
+    const es = openRunEventSource(`/api/runs/${runId}/events`)
 
     // Payloads are typed loosely by design: they are engine-defined JSON.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -517,7 +518,7 @@ export function useRunStream(runId: string | null): RunStreamState {
       }
 
       // A transport problem. The run is not implicated: say nothing about it.
-      if (es.readyState === EventSource.CLOSED) {
+      if (es.readyState === es.CLOSED) {
         // EventSource gave up (or we closed it after a terminal frame).
         setState((s) => (s.done ? s : { ...s, connection: 'closed' }))
         return

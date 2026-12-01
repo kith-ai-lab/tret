@@ -275,6 +275,11 @@
               }
             ],
             "title": "Oidc Login Url"
+          },
+          "teams_enabled": {
+            "default": false,
+            "title": "Teams Enabled",
+            "type": "boolean"
           }
         },
         "required": [

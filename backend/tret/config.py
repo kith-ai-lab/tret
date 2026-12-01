@@ -9,6 +9,7 @@ import copy
 import json
 import logging
 import math
+import re
 from functools import lru_cache
 from typing import Literal
 
@@ -29,6 +30,12 @@ _EGRESS_ALIASES = {
     "true": "on", "1": "on", "yes": "on", "enabled": "on",
     "false": "off", "0": "off", "no": "off", "disabled": "off", "": "off",
 }
+
+# Microsoft Entra tenant ids are GUIDs.
+_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# One CSP host-source: optional https:// scheme, optional leading wildcard label,
+# a dotted hostname, optional port. See Settings._parse_frame_ancestors.
+_FRAME_ANCESTOR_RE = re.compile(r"(https://)?(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?")
 
 # The values shipped in .env.example / the defaults below. Refused in production.
 DEFAULT_SECRET_KEY = "dev-secret-change-me"
@@ -555,6 +562,81 @@ class Settings(BaseSettings):
             return []
         if isinstance(value, str):
             return [d.strip().lower() for d in value.split(",") if d.strip()]
+        return value
+
+    # ── Microsoft Teams tab (api/teams_auth.py) ───────────────────────────────
+    # tret can be embedded as a personal tab in Microsoft Teams. The tab signs
+    # the user in silently with Teams SSO: the Teams client hands the page an
+    # Entra ID token for the Teams app registration, and api/teams_auth.py
+    # exchanges it for a short-lived tret session token. This is the Entra app
+    # (client) id of that registration. EMPTY (the default) IS THE ENTIRE
+    # SWITCH: the router is not mounted and a `tts_` bearer credential is
+    # ignored, so a deployment that doesn't set it is unaffected — see
+    # `teams_auth.teams_enabled`.
+    teams_client_id: str = ""
+    # The registration's Application ID URI (e.g.
+    # `api://app.example.com/botid-<client id>`). Teams SSO tokens normally
+    # carry the client id as `aud`, but an app registration on the v1 token
+    # format carries this URI instead; when set it is accepted as a second
+    # valid audience.
+    teams_app_id_uri: str = ""
+    # The delegated scope the token's `scp` claim must contain.
+    teams_scope: str = "access_as_user"
+    # Comma-separated Entra tenant GUIDs allowed to sign in. None/empty = any
+    # tenant (the registration is multi-tenant; tokens still have to be linked
+    # to an existing tret account, nothing is provisioned from a token).
+    teams_allowed_tenants: list[str] | None = None
+    # Comma-separated hosts allowed to embed tret in an iframe (the
+    # `frame-ancestors` CSP source list; see main.py::build_security_headers).
+    # None/empty = nobody (`frame-ancestors 'none'` plus `X-Frame-Options:
+    # DENY`, the default). For Teams: `teams.microsoft.com,*.teams.microsoft.com,
+    # *.cloud.microsoft` and friends.
+    frame_ancestors: list[str] | None = None
+    # Extra Entra client application ids (comma-separated GUIDs) whose tokens
+    # the Teams exchange accepts, on top of the built-in Microsoft Teams /
+    # Microsoft 365 / Outlook client ids (api/teams_auth.py::KNOWN_CLIENT_IDS).
+    # Only needed for a Microsoft host app that is not in that list.
+    teams_extra_client_ids: list[str] | None = None
+
+    @field_validator("teams_allowed_tenants", "teams_extra_client_ids", mode="before")
+    @classmethod
+    def _parse_guid_list(cls, value, info):
+        """Comma-separated GUIDs, lowercased; anything else is a configuration
+        error rather than a silently ineffective allowlist."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [t.strip().lower() for t in value.split(",") if t.strip()]
+        for entry in value:
+            if not _GUID_RE.fullmatch(str(entry)):
+                raise ValueError(f"{info.field_name} entry {entry!r} is not a GUID")
+        return value
+
+    @field_validator("frame_ancestors", mode="before")
+    @classmethod
+    def _parse_frame_ancestors(cls, value):
+        """Comma-separated CSP host sources, validated strictly.
+
+        THIS VALUE IS WRITTEN INTO A RESPONSE HEADER (main.py's
+        `Content-Security-Policy`), so this validator is the injection
+        defence: a `;` would let a value append directives, a space would add
+        sources, a quote would let it name `'none'`/`'self'`, and a bare `*`
+        or an `http://` source would let any (or any plaintext) page frame
+        tret. Only `[https://][*.]host.name[:port]` is accepted; everything
+        else fails startup with a clear message instead of being sanitised
+        into something the operator did not write.
+        """
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [h.strip().lower() for h in value.split(",") if h.strip()]
+        for entry in value:
+            if not isinstance(entry, str) or not _FRAME_ANCESTOR_RE.fullmatch(entry):
+                raise ValueError(
+                    f"frame_ancestors entry {entry!r} is not a valid host source: expected "
+                    "comma-separated hosts like 'teams.microsoft.com', '*.teams.microsoft.com' or "
+                    "'https://*.cloud.microsoft' (no bare '*', quotes, spaces, ';' or http://)"
+                )
         return value
 
     @field_validator("auth_mode", mode="before")

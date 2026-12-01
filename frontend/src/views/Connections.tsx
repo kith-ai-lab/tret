@@ -21,6 +21,8 @@ import { formatDateTime } from '../components/shared/format'
 import { Modal } from '../components/shared/Modal'
 import { QueryError } from '../components/shared/MonoTable'
 import { StatusBadge } from '../components/shared/StatusBadge'
+import { BrowserOnlyNote } from '../teams/BrowserOnlyNote'
+import { isTeamsMode } from '../teams/session'
 
 const PROVIDER_LABELS: Record<ConnectionProvider, string> = {
   gdrive: 'Google Drive',
@@ -263,14 +265,18 @@ function ProviderCard({
             </div>
           ) : isAdmin ? (
             <>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={authorizeMutation.isPending}
-                onClick={() => authorizeMutation.mutate()}
-              >
-                {authorizeMutation.isPending ? 'Redirecting…' : `Connect ${PROVIDER_LABELS[info.provider]}`}
-              </button>
+              {isTeamsMode() ? (
+                <BrowserOnlyNote what="Connecting needs a browser sign-in" />
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={authorizeMutation.isPending}
+                  onClick={() => authorizeMutation.mutate()}
+                >
+                  {authorizeMutation.isPending ? 'Redirecting…' : `Connect ${PROVIDER_LABELS[info.provider]}`}
+                </button>
+              )}
               <div className="callout callout-note" style={{ marginTop: 10 }}>
                 Runs and imports by anyone in this workspace will access files as the connected account.
               </div>
@@ -572,16 +578,19 @@ function M365WriteBackSection({
             Write-back is off. Enabling it re-opens Microsoft sign-in to grant edit access
             (Files.ReadWrite.All, Sites.ReadWrite.All).
           </div>
-          {isAdmin && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={enableMutation.isPending}
-              onClick={() => enableMutation.mutate()}
-            >
-              {enableMutation.isPending ? 'Redirecting…' : 'Enable write-back'}
-            </button>
-          )}
+          {isAdmin &&
+            (isTeamsMode() ? (
+              <BrowserOnlyNote what="Enabling needs a browser sign-in" />
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={enableMutation.isPending}
+                onClick={() => enableMutation.mutate()}
+              >
+                {enableMutation.isPending ? 'Redirecting…' : 'Enable write-back'}
+              </button>
+            ))}
           {enableError && (
             <div className="error-text" style={{ marginTop: 8 }}>
               {enableError.status === 403

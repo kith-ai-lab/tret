@@ -177,6 +177,7 @@ REVISION_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
     # Merge point: the audit fix c5e8a2d7b941 and the evaluation chain c5d1a8f3e726..e3a9c5d1b784
     # both revise b3f8c2a6d914. It adds no schema, so it carries no markers.
     ("f6b2d8e4a917", ()),
+    ("a4e7c1b9d352", (("external_identities", None),)),
 )
 
 # Every table any known revision creates. Used to tell "empty database" from

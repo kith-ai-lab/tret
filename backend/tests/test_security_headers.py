@@ -158,8 +158,7 @@ class _FakeProject:
     id = uuid.uuid4()
 
 
-@pytest.fixture()
-def findings_client(monkeypatch):
+def _findings_app_client(monkeypatch, headers=None):
     """The real findings router and the real middleware, with everything
     below `export_deliverable`'s own logic faked out — this test is about the
     header contract, not the deliverable assembly it wraps."""
@@ -176,7 +175,7 @@ def findings_client(monkeypatch):
     )
 
     app = FastAPI()
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, headers=headers)
     app.include_router(findings_api.router)
     app.dependency_overrides[current_user] = lambda: _FakeAdmin()
     app.dependency_overrides[current_workspace] = lambda: type(
@@ -192,6 +191,11 @@ def findings_client(monkeypatch):
     return TestClient(app)
 
 
+@pytest.fixture()
+def findings_client(monkeypatch):
+    return _findings_app_client(monkeypatch)
+
+
 def test_findings_html_export_keeps_its_own_sandboxed_csp(findings_client):
     response = findings_client.get(
         "/api/deliverables/my-deliverable/export", params={"format": "html"}
@@ -199,9 +203,25 @@ def test_findings_html_export_keeps_its_own_sandboxed_csp(findings_client):
     assert response.status_code == 200
     # The route's own, much stricter policy — never widened to the app default.
     assert response.headers["content-security-policy"] == (
-        "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
     )
     assert response.headers["referrer-policy"] == "no-referrer"
     assert response.headers["x-content-type-options"] == "nosniff"
     # The one header the route never set itself: the middleware still adds it.
     assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_findings_html_export_stays_unframeable_when_the_app_may_be_embedded(monkeypatch):
+    """With `TRET_FRAME_ANCESTORS` set the middleware drops `X-Frame-Options`, so the
+    export's own CSP is the only thing left forbidding a frame."""
+    from tret.config import Settings
+    from tret.main import build_security_headers
+
+    client = _findings_app_client(
+        monkeypatch, build_security_headers(Settings(frame_ancestors="teams.microsoft.com"))
+    )
+    response = client.get("/api/deliverables/my-deliverable/export", params={"format": "html"})
+    assert response.status_code == 200
+    assert "x-frame-options" not in response.headers
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert "teams.microsoft.com" not in response.headers["content-security-policy"]

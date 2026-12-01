@@ -1,5 +1,13 @@
 /** Typed fetch wrapper + interfaces for every tret API resource.
- *  All requests carry the session cookie (credentials: 'include'). */
+ *  All requests carry the session cookie (credentials: 'include'); inside a
+ *  Microsoft Teams tab they carry a bearer token instead (teams/session.ts). */
+
+import {
+  adoptTeamsWorkspace,
+  isTeamsMode,
+  setTeamsWorkspaceId,
+  teamsFetch,
+} from '../teams/session'
 
 // ── Resource types ───────────────────────────────────────────────────────
 
@@ -56,6 +64,17 @@ export interface AuthConfig {
   oidc_configured: boolean
   oidc_login_url: string | null
   edition?: 'standard' | 'cohort'
+  /** The server accepts Microsoft Teams tab sign-in (`/api/auth/teams/*`). */
+  teams_enabled?: boolean
+}
+
+/** GET /api/auth/teams/link — whether this tret account is connected to a
+ *  Microsoft account for the Teams tab. */
+export interface TeamsLinkStatus {
+  linked: boolean
+  tenant_id: string | null
+  label: string | null
+  linked_at: string | null
 }
 
 /** One member of the current workspace (backend: api/workspaces.py::MemberOut,
@@ -3783,10 +3802,30 @@ export function gateRefusalDetail(error: ApiError | null | undefined): string | 
   return null
 }
 
+/** Teams mode only: a call that moves the user to another workspace (accepting an
+ *  invite, creating a team) answers with the workspace it moved to; remember it
+ *  as the selection, since there is no cookie to carry it. */
+function followServerWorkspace(user: User): User {
+  if (isTeamsMode() && user.current_workspace_id) setTeamsWorkspaceId(user.current_workspace_id)
+  return user
+}
+
 interface RequestOptions {
   method?: string
   body?: unknown
   form?: FormData
+  /** Internal: this call is already the one retry after a workspace reset. */
+  retried?: boolean
+}
+
+let workspaceReset: Promise<unknown> | null = null
+
+/** Teams-mode safety net: the stored workspace id went stale (archived, left)
+ *  and the server wants a selection. Forget it and ask `me` again, once; `me`
+ *  falls back to the server's default and stores that. Never loops: the retry
+ *  carries `retried`, and `/auth/me` itself is exempt. */
+function isWorkspaceSelectionRefusal(status: number, message: string): boolean {
+  return isTeamsMode() && status === 409 && /workspace selection is required/i.test(message)
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -3800,7 +3839,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     init.body = JSON.stringify(options.body)
     init.headers = { 'Content-Type': 'application/json' }
   }
-  const res = await fetch(`/api${path}`, init)
+  const res = await teamsFetch(`/api${path}`, init)
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`
     let detail: unknown
@@ -3829,6 +3868,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       }
     } catch {
       /* non-JSON error body */
+    }
+    if (!options.retried && path !== '/auth/me' && isWorkspaceSelectionRefusal(res.status, message)) {
+      setTeamsWorkspaceId(null)
+      await (workspaceReset ??= api.me().finally(() => (workspaceReset = null)))
+      return request<T>(path, { ...options, retried: true })
     }
     throw new ApiError(res.status, message, detail, body)
   }
@@ -5044,14 +5088,45 @@ export const api = {
   // `oidc_logout_url`, when present, is where the browser should go next —
   // tret's own cookie is already cleared by this call either way.
   logout: () => request<{ ok: boolean; oidc_logout_url?: string }>('/auth/logout', { method: 'POST' }),
-  me: () => request<User>('/auth/me'),
-  switchWorkspace: (workspaceId: string) =>
-    request<User>('/auth/workspace', { method: 'POST', body: { workspace_id: workspaceId } }),
+  // In Teams mode there is no cookie `wid`, so the workspace is the locally
+  // stored id (see teams/session.ts): `adoptTeamsWorkspace` points the returned
+  // user at it. A no-op outside Teams mode.
+  me: () => request<User>('/auth/me').then(adoptTeamsWorkspace),
+  switchWorkspace: (workspaceId: string): Promise<User> => {
+    if (isTeamsMode()) {
+      // Teams mode switches by the stored id + `X-Tret-Workspace` header, not by
+      // re-minting a cookie it does not have.
+      setTeamsWorkspaceId(workspaceId)
+      return api.me()
+    }
+    return request<User>('/auth/workspace', { method: 'POST', body: { workspace_id: workspaceId } })
+  },
+  // Microsoft Teams account link (404 while the server has Teams turned off).
+  teamsLinkStatus: () => request<TeamsLinkStatus>('/auth/teams/link'),
+  // Cookie sessions only (403 for a Teams session). Link flow, run in the sign-in
+  // popup: `start` returns the Microsoft sign-in URL; Microsoft redirects back
+  // with an id_token + state, which `completeTeamsLink` binds to this account.
+  teamsLinkStart: (hints: { loginHint?: string; tenantId?: string; objectId?: string } = {}) =>
+    request<{ authorize_url: string; state: string }>('/auth/teams/link/start', {
+      method: 'POST',
+      body: {
+        ...(hints.loginHint ? { login_hint: hints.loginHint } : {}),
+        ...(hints.tenantId && hints.objectId
+          ? { expected_tenant_id: hints.tenantId, expected_object_id: hints.objectId }
+          : {}),
+      },
+    }),
+  completeTeamsLink: (body: { id_token: string; state: string }) =>
+    request<{ linked: boolean; tenant_id: string; label: string | null }>('/auth/teams/link', {
+      method: 'POST',
+      body,
+    }),
+  teamsUnlink: () => sessionRequest<void>('/auth/teams/link', 'DELETE'),
   acceptInvite: (token: string) =>
     // Mirrors switch_workspace, by design (backend: api/workspaces.py
     // ::accept_invite): joins + switches to the invited workspace and
     // re-mints the cookie, returning the same UserOut shape.
-    request<User>(`/auth/invites/${encodeURIComponent(token)}/accept`, { method: 'POST' }),
+    request<User>(`/auth/invites/${encodeURIComponent(token)}/accept`, { method: 'POST' }).then(followServerWorkspace),
   // Invites addressed to the signed-in user's own email that can still be
   // accepted; empty unless the account's email counts as verified.
   pendingInvites: () => request<PendingInvite[]>('/auth/invites/pending'),
@@ -5064,7 +5139,7 @@ export const api = {
     // Mirrors switch_workspace, by design (backend: api/workspaces.py
     // ::create_team_workspace): creates the team workspace, makes this user
     // its owner, switches the session to it, and returns UserOut.
-    request<User>('/workspaces', { method: 'POST', body: { name } }),
+    request<User>('/workspaces', { method: 'POST', body: { name } }).then(followServerWorkspace),
   // Soft-deletes a team workspace (owner only; `confirm_name` must match its
   // name). Returns UserOut with the session moved to the caller's default
   // workspace when they were inside the archived one.
@@ -5072,7 +5147,7 @@ export const api = {
     request<User>(`/workspaces/${workspaceId}/archive`, {
       method: 'POST',
       body: { confirm_name: confirmName },
-    }),
+    }).then(followServerWorkspace),
   workspaceMembers: (workspaceId: string) =>
     request<WorkspaceMember[]>(`/workspaces/${workspaceId}/members`),
   createInvite: (workspaceId: string, email: string, role: string) =>
@@ -5261,7 +5336,7 @@ export const api = {
   ): Promise<Blob> => api.fetchFileBlob(api.batchTargetFileUrl(id, tid, path), signal),
   /** Fetch any same-origin file URL as a Blob; throws `ApiError` on a non-2xx response. */
   fetchFileBlob: async (url: string, signal?: AbortSignal): Promise<Blob> => {
-    const res = await fetch(url, {
+    const res = await teamsFetch(url, {
       credentials: 'include',
       signal,
     })
@@ -5712,7 +5787,7 @@ export const api = {
     request<DivSet>(`/eval/divergence/${id}/review`, { method: 'POST', body }),
   // The delete answers 204 with no body, which `request` cannot parse, so it reads the status itself.
   evalDivDelete: async (id: string): Promise<void> => {
-    const res = await fetch(`/api/eval/divergence/${id}`, { method: 'DELETE', credentials: 'include' })
+    const res = await teamsFetch(`/api/eval/divergence/${id}`, { method: 'DELETE', credentials: 'include' })
     if (res.ok) return
     let message = `${res.status} ${res.statusText}`
     let detail: unknown
@@ -5746,7 +5821,7 @@ export const api = {
   },
   // The delete answers 204 with no body, which `request` cannot parse, so it reads the status itself.
   triadDeleteDraft: async (id: string): Promise<void> => {
-    const res = await fetch(`/api/triad/drafts/${id}`, { method: 'DELETE', credentials: 'include' })
+    const res = await teamsFetch(`/api/triad/drafts/${id}`, { method: 'DELETE', credentials: 'include' })
     if (res.ok) return
     let message = `${res.status} ${res.statusText}`
     let detail: unknown
@@ -5995,7 +6070,7 @@ export interface SessionGroup {
 
 // Like `request`, but tolerates an empty body (DELETE answers 204).
 async function sessionRequest<T>(path: string, method: string, body?: unknown): Promise<T> {
-  const res = await fetch(`/api${path}`, {
+  const res = await teamsFetch(`/api${path}`, {
     method,
     credentials: 'include',
     ...(body !== undefined

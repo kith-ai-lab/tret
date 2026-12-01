@@ -26,6 +26,7 @@ import { type Column, MonoTable, QueryError } from '../components/shared/MonoTab
 import { ProviderKeyForm } from '../components/shared/ProviderKeyForm'
 import { StatusBadge } from '../components/shared/StatusBadge'
 import { useEdition } from '../edition'
+import { TeamsAccountSection } from '../teams/TeamsAccountSection'
 
 export function SettingsView() {
   // The cohort edition keeps what a member needs for their own work: their
@@ -42,6 +43,7 @@ export function SettingsView() {
           <h1 className="view-title">Settings</h1>
           <div className="view-sub">Your OneDrive connection, credits and emissions factors.</div>
         </div>
+        <TeamsAccountSection />
         <ConnectionsTeaser />
         <BillingSection />
         <FootprintCard />
@@ -62,6 +64,7 @@ export function SettingsView() {
       <WorkspaceMembersSection />
       <InstanceUsersSection />
       <ProviderKeys />
+      <TeamsAccountSection />
       <ConnectionsTeaser />
       <BillingSection />
       <SpendBudgetSection />

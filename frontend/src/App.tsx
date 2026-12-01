@@ -9,6 +9,9 @@ import { ErrorBoundary } from './components/shared/ErrorBoundary'
 import { FirstRunSetup } from './components/shared/FirstRunSetup'
 import { normalizeEdition, visibleNav } from './edition'
 import { AppRoutes } from './router'
+import { isTeamsMode } from './teams/session'
+import { TeamsErrorScreen } from './teams/TeamsScreens'
+import { TeamsLinkPage } from './teams/TeamsLinkPage'
 import { Login } from './views/Login'
 
 type Theme = 'light' | 'dark'
@@ -25,7 +28,9 @@ function useTheme(): [Theme, () => void] {
   )
 
   useEffect(() => {
-    if (LIGHT_ONLY) return
+    // Inside Teams the host owns the theme (teams/bootstrap.ts sets it): leave
+    // <html> and the stored preference alone.
+    if (LIGHT_ONLY || isTeamsMode()) return
     if (theme === 'dark') {
       document.documentElement.setAttribute('data-theme', 'dark')
     } else {
@@ -42,6 +47,7 @@ type NavCountKey = 'approvals' | 'deliverables'
 
 export default function App() {
   const queryClient = useQueryClient()
+  const location = useLocation()
   const [theme, toggleTheme] = useTheme()
   const meQuery = useQuery({
     queryKey: ['me'],
@@ -59,8 +65,16 @@ export default function App() {
   }
 
   if (meQuery.isError || !meQuery.data) {
+    // A Teams tab never shows the login form: Teams owns identity, so a dead
+    // session (refresh failed) is a retry, not a sign-in.
+    if (isTeamsMode()) {
+      return <TeamsErrorScreen title="Session ended" message="Your tret session ended. Reload to sign in again." />
+    }
     return <Login onLogin={() => queryClient.invalidateQueries({ queryKey: ['me'] })} />
   }
+
+  // The sign-in popup Teams opens to link accounts: a bare page, no app shell.
+  if (location.pathname === '/teams/link') return <TeamsLinkPage />
 
   return (
     <div className="app-shell">
@@ -136,7 +150,7 @@ function Sidebar({
         {edition !== 'cohort' && <MarketplaceReviewNavItem />}
         {edition !== 'cohort' && <EvaluationNavItem />}
       </nav>
-      {!LIGHT_ONLY && (
+      {!LIGHT_ONLY && !isTeamsMode() && (
         <button
           type="button"
           className="theme-toggle"
@@ -152,9 +166,11 @@ function Sidebar({
           {user.display_name}
         </div>
         <div className="role">{user.role}</div>
-        <button className="btn btn-sm" onClick={onLogout}>
-          Log out
-        </button>
+        {!isTeamsMode() && (
+          <button className="btn btn-sm" onClick={onLogout}>
+            Log out
+          </button>
+        )}
       </div>
     </aside>
   )

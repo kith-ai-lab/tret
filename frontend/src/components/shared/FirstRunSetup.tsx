@@ -3,6 +3,8 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 
 import { api, ApiError, type CheckoutKind, type PendingInvite, type User } from '../../api/client'
+import { BrowserOnlyNote } from '../../teams/BrowserOnlyNote'
+import { isTeamsMode } from '../../teams/session'
 import { Modal } from './Modal'
 import { ProviderKeyForm } from './ProviderKeyForm'
 
@@ -328,7 +330,11 @@ function CloudWelcome({
         from a prepaid credit balance{status.enabled ? '' : ' once this workspace adds some'}.
       </div>
 
-      {isAdmin ? (
+      {isAdmin && isTeamsMode() ? (
+        <div className="panel">
+          <BrowserOnlyNote what="Adding credits" />
+        </div>
+      ) : isAdmin ? (
         <div className="panel stack" style={{ gap: 12 }}>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <button

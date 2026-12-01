@@ -11,6 +11,8 @@
  */
 import { type ReactNode, useState } from 'react'
 
+import { BrowserOnlyNote } from '../../teams/BrowserOnlyNote'
+import { isTeamsMode } from '../../teams/session'
 import { htmlTitleSlug, isFullHtmlDocument } from './deliverables'
 import { SaveToFolder } from './SaveToFolder'
 import './chat-thread.css'
@@ -55,7 +57,7 @@ export function HtmlPreview({
   block,
   fence,
   filename: suggestedName,
-  serverUrl,
+  serverUrl: serverEndpoint,
   children,
 }: {
   html: string
@@ -78,6 +80,11 @@ export function HtmlPreview({
    *  is picked (the rendered preview is the default). */
   children?: ReactNode
 }) {
+  // The server preview is an <iframe src> / window.open of an API URL, which
+  // cannot carry the Teams bearer header: inside Teams the inert srcdoc render
+  // of the same HTML is used instead, with a pointer to the browser.
+  const inTeams = isTeamsMode()
+  const serverUrl = inTeams ? undefined : serverEndpoint
   // Opens on the rendered page; the source is one click away under "Code".
   const [view, setView] = useState<'preview' | 'code'>('preview')
   const filename = suggestedName ?? deliverableFilename(html)
@@ -154,8 +161,12 @@ export function HtmlPreview({
               srcDoc={html}
               loading="lazy"
             />
-            {conversationId && (
-              <div className="html-preview-status">Interactive parts run once the reply is saved.</div>
+            {inTeams && serverEndpoint ? (
+              <BrowserOnlyNote what="Interactive parts do not run in Teams" />
+            ) : (
+              conversationId && (
+                <div className="html-preview-status">Interactive parts run once the reply is saved.</div>
+              )
             )}
           </>
         ))}

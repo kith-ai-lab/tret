@@ -6,6 +6,7 @@ import { useQuery } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, ApiError, type BatchWrittenFile, type PackageMapUnit } from '../../api/client'
+import { DownloadLink } from '../../teams/DownloadLink'
 import { formatDateTime } from '../shared/format'
 import { MarkdownDoc } from '../shared/MarkdownDoc'
 import { Modal } from '../shared/Modal'
@@ -137,9 +138,9 @@ export function WrittenFileViewer({
   const links = (
     <div className="row" style={{ gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
       {file && (
-        <a className="btn btn-sm" href={downloadHref} download={basename(file.filename)}>
+        <DownloadLink className="btn btn-sm" href={downloadHref} download={basename(file.filename)}>
           Download
-        </a>
+        </DownloadLink>
       )}
       {sharepoint && (
         <ExtLink url={sharepoint}>
@@ -231,9 +232,9 @@ function FileBody({
           <div style={{ overflowWrap: 'anywhere' }}>{msg}</div>
         </div>
         <div>
-          <a className="btn btn-sm" href={downloadHref} download={basename(file.filename)}>
+          <DownloadLink className="btn btn-sm" href={downloadHref} download={basename(file.filename)}>
             Download
-          </a>
+          </DownloadLink>
         </div>
       </div>
     )
@@ -287,9 +288,9 @@ function PdfView({
       )}
       <div className="fine-print">
         If the PDF does not display,{' '}
-        <a href={downloadHref} download={name}>
+        <DownloadLink href={downloadHref} download={name}>
           download it
-        </a>
+        </DownloadLink>
         .
       </div>
     </div>
