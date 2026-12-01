@@ -1,9 +1,10 @@
 /** What was checked on an assistant reply, and the result (Learning round R26),
  *  plus the saved-file chips (R24). Replaces the old footer lines. Each badge
  *  says what was checked; clicking it expands the details. */
-import { type ReactNode, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 
+import { getAcceptedStates, setAccepted } from '../../api/acceptedFiles'
 import type { ChatMessage, ChatSavedFile, GroundingDetail } from '../../api/client'
 import './chat-thread.css'
 
@@ -265,7 +266,41 @@ export function ChecksBar({ message }: { message: ChatMessage }) {
 }
 
 /** "Saved week3.html to tret/ · audit" chips under the reply (R24). */
+const USE_AS_SOURCE_TIP =
+  'Tret will count the numbers in this file as evidence in later sessions. Only do this for files you have checked.'
+
 export function SavedFileChips({ files }: { files: ChatSavedFile[] | undefined }) {
+  // Which saved files a member accepted as a source (the server holds the state).
+  const [accepted, setAcceptedState] = useState<Record<string, boolean>>({})
+  const [busy, setBusy] = useState<string | null>(null)
+  const savedIds = (files ?? [])
+    .filter((f) => f.status !== 'failed' && f.status !== 'pending_approval' && f.status !== 'rejected')
+    .map((f) => f.finding_id)
+  const idsKey = savedIds.join(',')
+  useEffect(() => {
+    if (!idsKey) return
+    let live = true
+    getAcceptedStates(idsKey.split(','))
+      .then((states) => {
+        if (live) setAcceptedState(Object.fromEntries(Object.values(states).map((s) => [s.finding_id, s.accepted])))
+      })
+      .catch(() => undefined) // the toggle just shows "Use as a source"
+    return () => {
+      live = false
+    }
+  }, [idsKey])
+  const toggle = async (id: string) => {
+    const next = !accepted[id]
+    setBusy(id)
+    try {
+      const state = await setAccepted(id, next)
+      setAcceptedState((prev) => ({ ...prev, [id]: state.accepted }))
+    } catch {
+      /* leave the toggle as it was */
+    } finally {
+      setBusy(null)
+    }
+  }
   if (!files || files.length === 0) return null
   return (
     <div className="saved-files">
@@ -309,6 +344,18 @@ export function SavedFileChips({ files }: { files: ChatSavedFile[] | undefined }
                     )}
                   </>
                 )}
+                {' · '}
+                <button
+                  type="button"
+                  className="link-button"
+                  style={{ font: 'inherit', color: 'inherit', textDecoration: 'underline', background: 'none', border: 0, padding: 0, cursor: 'pointer' }}
+                  title={USE_AS_SOURCE_TIP}
+                  aria-pressed={!!accepted[f.finding_id]}
+                  disabled={busy === f.finding_id}
+                  onClick={() => void toggle(f.finding_id)}
+                >
+                  {accepted[f.finding_id] ? '✓ Used as a source' : 'Use as a source'}
+                </button>
               </>
             )}
           </span>

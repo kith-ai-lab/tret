@@ -11,6 +11,7 @@ from starlette.datastructures import MutableHeaders
 
 from tret import __version__
 from tret.api import (
+    accepted_files as accepted_files_api,
     analytics,
     auth,
     auto_approve as auto_approve_api,
@@ -486,6 +487,7 @@ def create_app() -> FastAPI:
     app.include_router(analytics.router)
     app.include_router(chat.router)
     app.include_router(chat_files_api.router)
+    app.include_router(accepted_files_api.router)
     app.include_router(chat_preview_api.router)
     app.include_router(runs.router)
     app.include_router(footprint_api.router)

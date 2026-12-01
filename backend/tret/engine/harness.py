@@ -146,6 +146,9 @@ from tret.engine.grounding import (
 from tret.services.edition import resolve_edition
 from tret.services.guardrails import resolve_guardrails, snapshot as guardrails_snapshot
 
+# Not offered in the cohort edition (datasets and vetted methods are turned off there).
+COHORT_WITHHELD_TOOLS = frozenset({"lookup_dataset", "run_method"})
+
 log = logging.getLogger("tret.harness")
 
 
@@ -1837,6 +1840,10 @@ class HarnessEngine:
             edition_withheld += [n for n in enabled_names if n == "run_analysis"]
         if not cohort:
             edition_withheld += [n for n in enabled_names if n == "import_table"]
+        else:
+            # The cohort works from the member's files and the web: datasets and
+            # vetted methods only cost it steps (also applies to helper runs).
+            edition_withheld += [n for n in enabled_names if n in COHORT_WITHHELD_TOOLS]
         if member_withheld or edition_withheld:
             enabled_names = [
                 n for n in enabled_names if n not in member_withheld and n not in edition_withheld

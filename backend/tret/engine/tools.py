@@ -348,9 +348,11 @@ def _document_tier_label(source_kind: str | None) -> str:
     return ""
 
 
-async def _uploaded_item_ids(ctx: RunContext) -> set[str]:
+async def _uploaded_item_ids(ctx: RunContext, *, accepted: bool | None = None) -> set[str]:
     """Drive item ids Tret itself uploaded (`payload["upload"]["item_id"]` of any
-    `connected_write` finding in this workspace)."""
+    `connected_write` finding in this workspace). `accepted=True` keeps only the
+    findings a member accepted as a source (`payload["accepted_as_input"]`),
+    `accepted=False` only the rest; `None` is every upload."""
     rows = await ctx.db.execute(
         select(Finding.payload)
         .join(Project, Project.id == Finding.project_id)
@@ -358,7 +360,11 @@ async def _uploaded_item_ids(ctx: RunContext) -> set[str]:
     )
     out: set[str] = set()
     for (payload,) in rows.all():
-        up = (payload or {}).get("upload") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if accepted is not None and bool(payload.get("accepted_as_input")) != accepted:
+            continue
+        up = payload.get("upload")
         if isinstance(up, dict) and up.get("item_id"):
             out.add(str(up["item_id"]))
     return out
@@ -366,16 +372,20 @@ async def _uploaded_item_ids(ctx: RunContext) -> set[str]:
 
 async def _written_by_tret(ctx: RunContext, doc: Document) -> bool:
     """True for a document Tret wrote: a generated one, or a connected item under a
-    `tret/` folder segment or whose drive item id is one Tret uploaded."""
+    `tret/` folder segment or whose drive item id is one Tret uploaded. A connected
+    item a member accepted as a source (`accepted_as_input` on its saved-file
+    finding) is not Tret's, so its figures count as evidence from then on."""
     if doc.source_kind == DRAFT_FILE_SOURCE_KIND:
         return True
     if doc.source_kind != CONNECTED_SOURCE_KIND:
         return False
     meta = doc.meta or {}
+    item_id = meta.get("item_id")
+    if item_id and str(item_id) in await _uploaded_item_ids(ctx, accepted=True):
+        return False
     segments = [p.strip().lower() for p in str(meta.get("path") or "").replace("\\", "/").split("/")]
     if "tret" in segments[:-1]:
         return True
-    item_id = meta.get("item_id")
     return bool(item_id) and str(item_id) in await _uploaded_item_ids(ctx)
 
 

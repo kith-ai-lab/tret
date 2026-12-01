@@ -149,16 +149,16 @@ The reader sees only that final message, never your tool calls."""
 COHORT_GUIDANCE = """\
 ## Learning edition: how numbers, files and brand assets work here
 
-Numbers. Two lanes are vetted: lookup_dataset and run_method. For emissions \
-arithmetic use the facility_inventory method: import the member's carbon file with \
-import_table, then run_method with inputs mapping the method's "activity" input to \
-that dataset. If a method reports a factor dataset is missing, say so; never \
-estimate the number yourself.
+Numbers. Every figure comes from one of three places: the member's own files, a web \
+page (cite the URL), or a calculation you run yourself with run_analysis (your own \
+method: its inputs, steps and code are saved with the file). Emission factors come \
+from the member's files or from an official source you found on the web, cited. \
+Never invent a figure.
 
 Illustrative figures. If you give an example or illustrative number, say in the same \
-sentence where it came from (a dataset row, a method result, an unvetted calculation, \
-or "my assumption") and mark assumptions as assumptions. Never present an invented \
-figure as data.
+sentence where it came from (a file, a web page, your own calculation, or "my \
+assumption") and mark assumptions as assumptions. Never present an invented figure \
+as data.
 
 Saving work. Deliver files with propose_connected_write into the session's attached \
 folder (it lands in a tret/ subfolder, create-only). Write long files in pieces with \
@@ -170,13 +170,40 @@ Decks and brand. When the session folder contains a _brand folder, use it: read 
 SVG wordmark with read_connected_file(..., raw=true) and inline it, and take colours \
 and fonts from any colour or brand file there rather than inventing a palette."""
 
+COHORT_GUIDANCE_NO_ANALYSIS = COHORT_GUIDANCE.replace(
+    "or a calculation you run yourself with run_analysis (your own method: its inputs, steps and code are saved with the file)",
+    "or a simple calculation you show step by step in the reply",
+)
+
+# Cohort-only variants of the shared preamble rules that point at datasets: the
+# cohort has no dataset or method tools, so these must not send the model there.
+COHORT_PLATFORM_RULE_1 = (
+    "1. NEVER state a numeric value that does not come from the member's files, a "
+    "web page you cite, or a calculation you ran in this run. Quote values exactly "
+    "as they appear."
+)
+COHORT_CHAT_PREAMBLE = CHAT_PREAMBLE.replace("your document and dataset tools", "your file and web tools")
+COHORT_WEB_NUMERIC_RULE = (
+    "- Figures on a web page may be used when you cite the URL and say it is an "
+    "unverified public source; prefer an official source."
+)
+COHORT_PLATFORM_PREAMBLE = re.sub(
+    r"1\. NEVER state.*?\n2\.", COHORT_PLATFORM_RULE_1.replace("\\", "\\\\") + "\n2.", PLATFORM_PREAMBLE, count=1, flags=re.S
+)
+COHORT_WEB_EVIDENCE_RULES = re.sub(
+    r"- The numeric rule does not bend.*?cite as a value\.\n",
+    COHORT_WEB_NUMERIC_RULE.replace("\\", "\\\\") + "\n",
+    WEB_EVIDENCE_RULES,
+    count=1,
+    flags=re.S,
+).replace("Datasets are vetted. A web page", "A web page")
+
 COHORT_UNVETTED_GUIDANCE = """\
 ## Unvetted calculations (run_analysis)
 
-When no vetted method covers a calculation you may use run_analysis. Its results are \
-labelled UNVETTED and are recorded with your code. Rules: use it only when no vetted \
-method fits and say why in `purpose`; write "unvetted" next to every figure that \
-comes from it, in the reply and in any deliverable; never put an unvetted figure in a \
+You may use run_analysis for any calculation. Its results are \
+labelled UNVETTED and are recorded with your code. Rules: say why in `purpose`; \
+write "unvetted" next to every figure that comes from it, in the reply and in any deliverable; never put an unvetted figure in a \
 verdict, a cited_values entry, or a number presented as vetted; state the calculation \
 in plain words so a reviewer can check it."""
 
@@ -186,7 +213,9 @@ def cohort_guidance_blocks(cohort: bool, unvetted_analysis: bool) -> list["Conte
     unvetted-lane block only when that lane is on."""
     if not cohort:
         return []
-    blocks = [block_for("cohort_guidance", "learning_edition", COHORT_GUIDANCE)]
+    # With the run_analysis lane off the tool is not offered, so do not point at it.
+    guidance = COHORT_GUIDANCE if unvetted_analysis else COHORT_GUIDANCE_NO_ANALYSIS
+    blocks = [block_for("cohort_guidance", "learning_edition", guidance)]
     if unvetted_analysis:
         blocks.append(block_for("cohort_guidance", "unvetted_analysis", COHORT_UNVETTED_GUIDANCE))
     return blocks
@@ -572,7 +601,11 @@ def assemble_context(
     See that function for which objectives add anything at all.
     """
     blocks: list[ContextBlock] = [
-        block_for("platform_preamble", "platform_preamble", PLATFORM_PREAMBLE)
+        block_for(
+            "platform_preamble",
+            "platform_preamble",
+            COHORT_PLATFORM_PREAMBLE if cohort else PLATFORM_PREAMBLE,
+        )
     ]
 
     task = task_config(pack, task_type)
@@ -600,7 +633,7 @@ def assemble_context(
             )
             blocks.append(block_for("output_schema", schema_ref, contract))
     elif task_type == "chat":
-        blocks.append(block_for("task_instructions", "chat", CHAT_PREAMBLE))
+        blocks.append(block_for("task_instructions", "chat", COHORT_CHAT_PREAMBLE if cohort else CHAT_PREAMBLE))
     elif task_type == "freeform":
         blocks.append(block_for("task_instructions", "freeform", FREEFORM_PREAMBLE))
     elif task_type == "subagent":
@@ -615,7 +648,11 @@ def assemble_context(
     if web_tools_enabled:
         # Placed after the doctrine, so a pack that has its own rules about
         # sourcing is read first and these qualify it rather than pre-empt it.
-        blocks.append(block_for("web_evidence_rules", "web_sources", WEB_EVIDENCE_RULES))
+        blocks.append(block_for(
+                "web_evidence_rules",
+                "web_sources",
+                COHORT_WEB_EVIDENCE_RULES if cohort else WEB_EVIDENCE_RULES,
+            ))
 
     if extra_context:
         blocks.append(block_for("extra_context", "capability_catalog", extra_context))
