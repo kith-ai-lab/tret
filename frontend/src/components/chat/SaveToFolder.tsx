@@ -5,7 +5,7 @@
  *  message (`chatFilesApi.saveFile` names only the message and block). A save
  *  never overwrites: a name already in the folder gets a renamed second file,
  *  and the message reports the name actually written. */
-import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createContext,
   useCallback,
@@ -17,6 +17,7 @@ import {
 } from 'react'
 
 import {
+  api,
   chatFilesApi,
   type ChatSavedFile,
   type ConversationDetail,
@@ -56,7 +57,7 @@ function useFolderChoice(conversationId: string): [string, (slug: string) => voi
   return [slug, set]
 }
 
-function useSaveTargets(conversationId: string) {
+export function useSaveTargets(conversationId: string) {
   const query = useQuery({
     queryKey: ['write-targets', conversationId],
     queryFn: () => chatFilesApi.writeTargets(conversationId),
@@ -76,18 +77,30 @@ function useSaveTargets(conversationId: string) {
 /** The newest autosaved file of this block (cohort edition), read from the
  *  conversation the Chat view already holds: the entries sit on the reply's
  *  messages (a continuation's own run carries the blocks it wrote). */
-function useAutoSaved(conversationId: string, messageIndex: number, fence?: number): ChatSavedFile | null {
+function useAutoSaved(
+  conversationId: string,
+  messageIndex: number,
+  fence?: number,
+  documentId?: string,
+): ChatSavedFile | null {
+  // Reads the conversation the Chat view already fetches. The queryFn is the
+  // real one (not skipToken): an invalidation after a save may refetch through
+  // this observer's options, and skipToken would make that refetch fail.
   const conversation = useQuery<ConversationDetail>({
     queryKey: ['conversation', conversationId],
-    queryFn: skipToken, // read-only: the Chat view fetches it
+    queryFn: () => api.getConversation(conversationId),
+    staleTime: Infinity,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
   }).data
-  if (fence === undefined || !conversation) return null
+  if ((fence === undefined && !documentId) || !conversation) return null
   const messages = conversation.messages ?? []
   let found: ChatSavedFile | null = null
   for (let i = messageIndex; i < messages.length; i++) {
     if (i > messageIndex && !messages[i].continuation && messages[i].role === 'assistant') break
     for (const f of messages[i].saved_files ?? []) {
-      if (f.auto && f.status === 'uploaded' && f.message === messageIndex && f.fence === fence) found = f
+      if (!f.auto || f.status !== 'uploaded') continue
+      if (documentId ? f.document_id === documentId : f.message === messageIndex && f.fence === fence) found = f
     }
   }
   return found
@@ -95,7 +108,7 @@ function useAutoSaved(conversationId: string, messageIndex: number, fence?: numb
 
 type Note = { kind: 'ok' | 'err'; text: string } | null
 
-function useMountedLock() {
+export function useMountedLock() {
   const lock = useRef(false)
   const mounted = useRef(true)
   useEffect(() => {
@@ -111,7 +124,7 @@ function savedText(result: SaveFileResult): string {
   return `Saved ${result.filename} to tret/${result.audit_filename ? ' (audit file written too)' : ''}`
 }
 
-function FolderSelect({ s }: { s: ReturnType<typeof useSaveTargets> }) {
+export function FolderSelect({ s }: { s: ReturnType<typeof useSaveTargets> }) {
   if (s.targets.length < 2) return null
   return (
     <select value={s.slug} onChange={(e) => s.setSlug(e.target.value)} aria-label="Folder to save to">
@@ -125,7 +138,7 @@ function FolderSelect({ s }: { s: ReturnType<typeof useSaveTargets> }) {
 }
 
 /** The button label/behaviour when there is nowhere to save yet. */
-function NoTargetButton({ s, label = 'Save to folder' }: { s: ReturnType<typeof useSaveTargets>; label?: string }) {
+export function NoTargetButton({ s, label = 'Save to folder' }: { s: ReturnType<typeof useSaveTargets>; label?: string }) {
   return s.chooseFolder ? (
     <button type="button" onClick={s.chooseFolder} title="Pick a OneDrive folder to attach to this session">
       Choose folder…
@@ -143,12 +156,15 @@ export function SaveToFolder({
   messageIndex,
   fence,
   block,
+  documentId,
 }: {
   filename: string
   conversationId: string
   messageIndex: number
   /** Index among all fenced blocks of the reply (preferred). */
   fence?: number
+  /** A drafted file: the server saves that document (no fence is sent). */
+  documentId?: string
   /** Legacy html-only index; used only when `fence` is not given. */
   block?: number | null
 }) {
@@ -158,7 +174,7 @@ export function SaveToFolder({
   const [message, setMessage] = useState<Note>(null)
   // The lock is a ref (not the `saving` state) so a double click cannot post twice.
   const { lock, mounted } = useMountedLock()
-  const auto = useAutoSaved(conversationId, messageIndex, fence)
+  const auto = useAutoSaved(conversationId, messageIndex, fence, documentId)
 
   const save = async () => {
     if (lock.current) return
@@ -169,7 +185,11 @@ export function SaveToFolder({
       const result = await chatFilesApi.saveFile(conversationId, {
         filename,
         message: messageIndex,
-        ...(fence !== undefined ? { fence } : { block: block ?? null }),
+        ...(documentId
+          ? { document_id: documentId }
+          : fence !== undefined
+            ? { fence }
+            : { block: block ?? null }),
         target_slug: s.slug || undefined,
       })
       if (!mounted.current) return

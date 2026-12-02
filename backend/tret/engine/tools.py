@@ -2315,8 +2315,8 @@ DRAFT_FILE_SOURCE_KIND = "generated"
 @builtin(
     "draft_file",
     "Build a long file in pieces. Use it for any file too long to write in one go (a full HTML "
-    "deck, a long report): create it with the first part (mode \"create\", which replaces a "
-    "working file of the same name), then add the rest with mode \"append\" in as many calls as "
+    "deck, a long report): create it with the first part (mode \"create\"; a second create of the "
+    "same name starts a new version and keeps the earlier one), then add the rest with mode \"append\" in as many calls as "
     "needed. Each call returns the file's document id and current size. When it is complete, save "
     "it with propose_connected_write(document_id=<that id>). Nothing is written to OneDrive or "
     "SharePoint by this tool.",
@@ -2346,14 +2346,27 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
     scope = str(ctx.conversation_id or ctx.run_id)
     rows = (
         await ctx.db.execute(
-            select(Document).where(
+            select(Document)
+            .where(
                 Document.project_id == ctx.project_id,
                 Document.source_kind == DRAFT_FILE_SOURCE_KIND,
                 Document.filename == safe_name,
+                Document.meta["scope"].as_string() == scope,
             )
+            .order_by(Document.created_at.desc(), Document.id)
         )
     ).scalars().all()
-    existing = next((d for d in rows if (d.meta or {}).get("scope") == scope), None)
+    # The newest row of this name in this scope that nothing has replaced.
+    existing = next(
+        (
+            d
+            for d in rows
+            if (d.meta or {}).get("scope") == scope and not (d.meta or {}).get("superseded_by")
+        ),
+        None,
+    )
+    scope_rows = [d for d in rows if (d.meta or {}).get("scope") == scope]
+    next_version = max((int((d.meta or {}).get("draft_version") or 1) for d in scope_rows), default=0) + 1
 
     settings = get_settings()
     store = get_store(settings)
@@ -2386,7 +2399,11 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
             await store.delete(key)
         raise
 
-    if existing is None:
+    replaced = existing is not None and mode == "create"
+    if existing is None or replaced:
+        # A create never rewrites an earlier draft: it starts a new row and the old
+        # one stays (marked superseded), so a draft the member is looking at or
+        # has saved does not change underneath them.
         run = await ctx.db.get(Run, ctx.run_id)
         doc = await ingest_document(
             project_id=ctx.project_id,
@@ -2404,23 +2421,29 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
                 "scope": scope,
                 "conversation_id": str(ctx.conversation_id) if ctx.conversation_id else None,
                 "run_id": str(ctx.run_id),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
                 "parts": 1,
+                "draft_version": next_version,
             },
         )
         ctx.db.add(doc)
         await ctx.db.flush()
+        if replaced:
+            existing.meta = {**(existing.meta or {}), "superseded_by": str(doc.id)}
+            await ctx.db.flush()
     else:
         doc = existing
         old_key = doc.storage_key
         text, extract_meta, status = await extract_bounded(safe_name, data)
-        parts = int((doc.meta or {}).get("parts") or 1) + 1 if mode == "append" else 1
+        parts = int((doc.meta or {}).get("parts") or 1) + 1
         doc.sha256 = sha
         doc.byte_size = len(data)
         doc.storage_key = key
         doc.storage_path = str(storage_path)
         doc.extracted_text = text or None
         doc.extraction_status = status
-        doc.meta = {**(doc.meta or {}), **extract_meta, "parts": parts, "run_id": str(ctx.run_id)}
+        doc.meta = {**(doc.meta or {}), **extract_meta, "parts": parts, "run_id": str(ctx.run_id),
+                    "updated_at": datetime.now(timezone.utc).isoformat()}
         await ctx.db.flush()
         if old_key and old_key != key:
             try:
@@ -2429,12 +2452,15 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
                 log.warning("could not remove the replaced draft_file blob %s", old_key, exc_info=True)
     if doc.id not in ctx.document_ids:
         ctx.document_ids.append(doc.id)
-    verb = "Appended to" if existing is not None and mode == "append" else (
-        "Replaced" if existing is not None else "Created"
-    )
+    if replaced:
+        verb = f"Started a new version (draft {next_version}) of working file"
+        kept = f" The earlier draft is kept as document {existing.id}."
+    else:
+        verb = "Appended to working file" if existing is not None else "Created working file"
+        kept = ""
     return (
-        f"{verb} working file {safe_name} — document {doc.id}, now {len(data)} bytes "
-        f"(+{len(addition)}), sha256 {sha[:12]}. Add more with draft_file(mode=\"append\"), or "
+        f"{verb} {safe_name} — document {doc.id}, now {len(data)} bytes "
+        f"(+{len(addition)}), sha256 {sha[:12]}.{kept} Add more with draft_file(mode=\"append\"), or "
         f"save it with propose_connected_write(document_id=\"{doc.id}\", target=...). Saving "
         "records the file's hash, so finish appending before you propose it."
     )

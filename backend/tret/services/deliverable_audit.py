@@ -167,10 +167,33 @@ async def build_audit(
     if root is not None and isinstance(root.guardrails, dict):
         guardrails = root.guardrails.get("settings")
 
+    # A member's edit is the member's text: the run info below stays, but as the
+    # run the original came from, and nothing certifies the edited text's numbers.
+    edited_section = None
+    payload = finding.payload or {}
+    if payload.get("edited_by_member"):
+        editor_id = (finding.provenance or {}).get("edited_by_user")
+        editor = None
+        if editor_id:
+            try:
+                editor = await db.get(User, uuid.UUID(str(editor_id)))
+            except (ValueError, TypeError):
+                editor = None
+        edited_section = {
+            "edited_by": {
+                "user_id": str(editor_id) if editor_id else None,
+                "display_name": editor.display_name if editor is not None else None,
+            },
+            "edited_from": payload.get("edited_from"),
+            "note": "A member edited this file in Tret and saved it as a new version. "
+            "Its text is the member's, not the model's.",
+        }
+        grounding = None
+
     cost = sum((Decimal(r.cost_usd or 0) for r in tree), Decimal(0))
     reported = [Decimal(r.reported_cost_usd) for r in tree if r.reported_cost_usd is not None]
     energy = [Decimal(r.energy_wh) for r in tree if r.energy_wh is not None]
-    return {
+    audit = {
         "schema": AUDIT_SCHEMA,
         "file": {"name": filename, "path": saved_path, "sha256": sha256, "bytes": byte_size},
         "produced_by": {
@@ -203,7 +226,15 @@ async def build_audit(
             "co2e_g": _co2e_g(tree),
             "note": "Estimates from the run records at the moment the file was saved; see docs/eco-accounting.md.",
         },
-    }
+        }
+    if edited_section is not None:
+        audit["edited_by_member"] = edited_section
+        audit["original_run_note"] = (
+            "run_id, models, files_read, run_tree and the other run details describe the run the original "
+            "text came from. They do not certify the member's edited text."
+        )
+        audit["grounding_note"] = "Not checked: the member edited this file after Tret wrote it."
+    return audit
 
 
 def audit_bytes(audit: dict) -> bytes:

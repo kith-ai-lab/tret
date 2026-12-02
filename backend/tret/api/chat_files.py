@@ -11,10 +11,15 @@ Finding the `propose_connected_write` tool records (create-only into the
 target's `tret/` folder, sha256 of the bytes, audit sidecar) and runs it through
 the same `_decide` -> `_upload_connected_write` pipeline. A name already in the
 folder is not an error: the upload is renamed (a second file next to the first),
-and the response names the file actually written. The bytes are never
-client-supplied: the server reads them from the named assistant message (an HTML
-block, or the whole reply) and attributes them to that message's own run, so a
-member cannot forge a model's provenance onto content they wrote. The requesting
+and the response names the file actually written. The bytes are not
+client-supplied: the server reads them from the named assistant message (a fenced
+block, or the whole reply) or from a file the model drafted with `draft_file`
+(`document_id`), and attributes them to that message's own run, so a member
+cannot forge a model's provenance onto content they wrote. The one exception is
+a member EDIT (`content`): the member's own text for an addressed deliverable
+(a fence or a drafted file, which picks the run and message credited). It is
+always saved as the next version and is labelled `edited_by_member` in the
+finding, so it is never passed off as the model's output. The requesting
 member must hold the approver role and is the approver: clicking Save is their own
 act, stamped on the approval. It is
 recorded with purpose "auto" (an approval that is not a review), so saving a file
@@ -39,6 +44,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from tret.api.auth import current_user
 from tret.api.findings import _decide
@@ -57,11 +63,12 @@ from tret.api.workspace import (
 )
 from tret.config import get_settings
 from tret.db.engine import get_db, get_session_factory
-from tret.db.models import Conversation, Finding, Project, Run, User, Workspace, WorkspaceMember
+from tret.db.models import Conversation, Document, Finding, Project, Run, User, Workspace, WorkspaceMember
 from tret.engine.tools import MAX_CONNECTED_WRITE_CONTENT_BYTES
 from tret.services import connections as connections_service
 from tret.services.edition import resolve_edition
 from tret.services.guardrails import resolve_guardrails
+from tret.storage import document_bytes
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +129,12 @@ class SaveFileBody(BaseModel):
     message: int = Field(ge=0)
     block: int | None = Field(default=None, ge=0)
     fence: int | None = Field(default=None, ge=0)
+    # A file the model drafted with `draft_file` (a generated Document of this
+    # conversation), saved instead of a block of the message text.
+    document_id: uuid.UUID | None = None
+    # A MEMBER EDIT of the addressed deliverable (exactly one of `fence` or
+    # `document_id` says which): these are the bytes written, as the next version.
+    content: str | None = Field(default=None, max_length=4_194_304)
     target_slug: str | None = None
 
 
@@ -230,7 +243,8 @@ async def save_file(
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
 
-    # The bytes come from the stored message, never from the request.
+    # The bytes come from the stored message or a drafted file, never from the
+    # request, except a member edit (`content`), which is labelled as such.
     messages = conv.messages or []
     joined = joined_message(messages, body.message)
     if joined is None:
@@ -240,9 +254,33 @@ async def save_file(
     # run is credited. Stays the first message for a whole-reply save.
     origin = origins[0][1]
     fence_index: int | None = None
+    doc: Document | None = None
+    run: Run | None = None
     if body.block is not None and body.fence is not None:
         raise HTTPException(422, "send either `block` or `fence`, not both")
-    if body.fence is not None:
+    if body.content is not None:
+        if (body.fence is None) == (body.document_id is None) or body.block is not None:
+            raise HTTPException(422, "an edit names exactly one of `fence` or `document_id`")
+    if body.document_id is not None:
+        if body.block is not None or body.fence is not None:
+            raise HTTPException(422, "a drafted file is saved by `document_id` alone, without `block` or `fence`")
+        if not 0 <= body.message < len(messages) or messages[body.message].get("role") != "assistant":
+            raise HTTPException(404, "Message not found")
+        doc = await _drafted_document(db, conv, body.document_id)
+        try:
+            raw = await document_bytes(doc, get_settings())
+            content = raw.decode("utf-8")
+        except FileNotFoundError:
+            raise HTTPException(404, "Document not found") from None
+        except UnicodeDecodeError:
+            raise HTTPException(422, "This draft is not a text file") from None
+        _, _, draft_ext = doc.filename.rpartition(".")
+        if draft_ext and draft_ext != doc.filename:
+            safe_name = _with_extension(safe_name, draft_ext.lower())
+        run = await _run_of_draft(db, conv, doc)
+        if run is None:
+            raise HTTPException(409, {"code": "no_run", "message": "This draft has no run to attribute a saved file to."})
+    elif body.fence is not None:
         fences = fenced_blocks(text)
         if body.fence >= len(fences):
             raise HTTPException(404, "Block not found")
@@ -263,9 +301,14 @@ async def save_file(
         content = blocks[body.block].body
         fence_index = blocks[body.block].index
         origin = origin_message(origins, blocks[body.block].start)
-    msg = messages[origin]
-    # The finding's run is the run of the part the block starts in, never a client choice.
-    run = await _run_of_message(db, conv, msg)
+    edited_from: dict | None = None
+    if body.content is not None:
+        content = body.content
+        edited_from = {"document_id": str(doc.id)} if doc is not None else {"message": body.message, "fence": fence_index}
+    # The finding's run is the run of the part the block starts in (or that wrote
+    # the drafted file), never a client choice.
+    if run is None:
+        run = await _run_of_message(db, conv, messages[origin])
     if run is None:
         raise HTTPException(409, {"code": "no_run", "message": "This reply has no run to attribute a saved file to."})
 
@@ -284,11 +327,35 @@ async def save_file(
         kind=kind,
         filename=safe_name,
         content=content,
-        version=cohort,
+        version=cohort or edited_from is not None,  # an edit never takes the previous name
         auto=False,
         message=body.message,
         fence=fence_index,
+        document_id=str(doc.id) if doc is not None else None,
+        edited_from=edited_from,
     )
+
+
+async def _drafted_document(db: AsyncSession, conv: Conversation, document_id: uuid.UUID) -> Document:
+    """A file `draft_file` wrote in this conversation, or 404."""
+    doc = await db.get(Document, document_id)
+    if (
+        doc is None
+        or doc.source_kind != "generated"
+        or doc.project_id != conv.project_id
+        or (doc.meta or {}).get("scope") != str(conv.id)
+    ):
+        raise HTTPException(404, "Document not found")
+    return doc
+
+
+async def _run_of_draft(db: AsyncSession, conv: Conversation, doc: Document) -> Run | None:
+    """The run that last wrote a drafted file, when it belongs to `conv`."""
+    try:
+        run = await db.get(Run, uuid.UUID(str((doc.meta or {}).get("run_id"))))
+    except ValueError:
+        return None
+    return run if run is not None and run.conversation_id == conv.id else None
 
 
 async def _run_of_message(db: AsyncSession, conv: Conversation, msg: dict) -> Run | None:
@@ -386,6 +453,8 @@ async def write_block(
     auto: bool,
     message: int,
     fence: int | None,
+    document_id: str | None = None,
+    edited_from: dict | None = None,
 ) -> dict:
     """Save one block's bytes: the body of the Save button AND of autosave, so
     the finding, the audit sidecar and the `saved_files` entry are identical.
@@ -404,6 +473,7 @@ async def write_block(
         finding = _chat_save_finding(
             conv=conv, run=run, target=target, kind=kind, safe_name=safe_name, content=content,
             data=data, sha=sha, user_id=user_id, auto=auto, message=message, fence=fence,
+            document_id=document_id, edited_from=edited_from,
             content_type=_connected_write_content_type(safe_name),
         )
         db.add(finding)
@@ -435,7 +505,8 @@ async def write_block(
 
 
 def _chat_save_finding(
-    *, conv, run, target, kind, safe_name, content, data, sha, user_id, auto, message, fence, content_type
+    *, conv, run, target, kind, safe_name, content, data, sha, user_id, auto, message, fence, content_type,
+    document_id=None, edited_from=None,
 ) -> Finding:
     finding = Finding(
         run_id=run.id,
@@ -467,12 +538,21 @@ def _chat_save_finding(
             "message": message,
             "fence": fence,
             **({"auto": True} if auto else {}),
+            # A file the model drafted with draft_file: which one (the bytes are its).
+            **({"document_id": document_id} if document_id else {}),
+            # The member's own text for an addressed deliverable, never the model's.
+            **({"edited_by_member": True, "edited_from": edited_from} if edited_from else {}),
             "upload": None,
         },
         provenance={
             "model": run.model_used,
             "saved_by_user": str(user_id),
-            "via": "autosave after the chat turn" if auto else "POST /api/chat/{id}/files",
+            "via": (
+                "autosave after the chat turn"
+                if auto
+                else "member edit, POST /api/chat/{id}/files" if edited_from else "POST /api/chat/{id}/files"
+            ),
+            **({"edited_by_user": str(user_id)} if edited_from else {}),
             "retrieved_values": [],
             "document_ids": [],
         },
@@ -540,6 +620,87 @@ def first_message_of_reply(messages: list[dict], last: int) -> int:
     return i
 
 
+def _draft_version(d: Document) -> int:
+    return int((d.meta or {}).get("draft_version") or 1)
+
+
+async def _already_saved_shas(db: AsyncSession, conv: Conversation) -> set[tuple[str, str]]:
+    """`(document_id, sha256)` of every drafted file this conversation already has a
+    `connected_write` for: a chat save of it (`payload.document_id`) or the model's
+    own `propose_connected_write(document_id=...)` (`payload.source`)."""
+    rows = (
+        await db.execute(
+            select(Finding.payload)
+            .join(Run, Run.id == Finding.run_id)
+            .where(Run.conversation_id == conv.id, Finding.schema_slug == "connected_write")
+        )
+    ).scalars()
+    seen: set[tuple[str, str]] = set()
+    for payload in rows:
+        payload = payload or {}
+        if (payload.get("upload") or {}).get("status") not in (None, "uploaded"):
+            continue  # a failed upload saved nothing
+        source = payload.get("source") or {}
+        doc_id = payload.get("document_id") or (source.get("document_id") if source.get("kind") == "document" else None)
+        sha = payload.get("content_sha256") or source.get("sha256")
+        if doc_id and sha:
+            seen.add((str(doc_id), str(sha)))
+    return seen
+
+
+async def drafted_files_of_runs(db: AsyncSession, conv: Conversation, run_ids: set[str]) -> list[Document]:
+    """The generated Documents of `conv` whose latest write was by one of `run_ids`
+    (any version, superseded or not), ordered by filename then draft version."""
+    if not run_ids:
+        return []
+    rows = (
+        await db.execute(
+            select(Document)
+            .options(defer(Document.extracted_text))
+            .where(
+                Document.project_id == conv.project_id,
+                Document.source_kind == "generated",
+                Document.meta["scope"].as_string() == str(conv.id),
+            )
+        )
+    ).scalars()
+    out = [d for d in rows if str((d.meta or {}).get("run_id")) in run_ids]
+    out.sort(key=lambda d: (d.filename, _draft_version(d)))
+    return out
+
+
+async def _autosave_drafts(
+    db: AsyncSession, conv: Conversation, messages: list[dict], first: int, last: int
+) -> list[tuple[Document, str]]:
+    """`[(document, text)]`: the newest version of each file this reply drafted, as
+    text, leaving out what cannot or need not be saved (not UTF-8, over the cap,
+    already saved with these exact bytes)."""
+    run_ids = {str(m["run_id"]) for m in messages[first : last + 1] if m.get("run_id")}
+    newest: dict[str, Document] = {}
+    for d in await drafted_files_of_runs(db, conv, run_ids):
+        if (d.meta or {}).get("superseded_by"):
+            continue
+        prior = newest.get(d.filename)
+        if prior is None or _draft_version(d) > _draft_version(prior):
+            newest[d.filename] = d
+    if not newest:
+        return []
+    done = await _already_saved_shas(db, conv)
+    out: list[tuple[Document, str]] = []
+    for d in sorted(newest.values(), key=lambda d: d.filename):
+        if (str(d.id), d.sha256) in done or not 0 < d.byte_size <= MAX_CONNECTED_WRITE_CONTENT_BYTES:
+            continue
+        try:
+            data = await document_bytes(d, get_settings())
+            out.append((d, data.decode("utf-8")))
+        except (FileNotFoundError, UnicodeDecodeError):
+            continue
+        except Exception:  # noqa: BLE001 - one unreadable draft must not cancel the rest of the autosave
+            log.warning("autosave could not read draft document %s", d.id, exc_info=True)
+            continue
+    return out
+
+
 async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[dict]:
     """Save every saveable block of the reply that ends at message `last_message`
     to the session's folder, as the next version of each. Never raises: a
@@ -579,7 +740,8 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
                 return saved
             text, origins = joined
             blocks = saveable_blocks(text)
-            if not blocks:
+            drafts = await _autosave_drafts(db, conv, messages, first, last_message)
+            if not blocks and not drafts:
                 return saved
             resolved, _reason = await _targets_for(db, workspace_id, conv)
             # Only a session folder: never the workspace's shared output folder.
@@ -588,16 +750,23 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
                 log.debug("autosave of conversation %s skipped: no session folder", conversation_id)
                 return saved
             target, kind = session_targets[0]
-            if len(blocks) > MAX_AUTOSAVE_BLOCKS:
+            fences = {f.index: f for f in fenced_blocks(text)}
+            # One list, one cap: the reply's fenced blocks, then the files it drafted.
+            items: list[tuple[str, int | Document, str, str]] = [
+                ("fence", index, name, body) for index, name, body in blocks
+            ] + [("draft", d, d.filename, body) for d, body in drafts]
+            if len(items) > MAX_AUTOSAVE_BLOCKS:
                 log.info(
                     "autosave of conversation %s capped at %d of %d blocks",
-                    conversation_id, MAX_AUTOSAVE_BLOCKS, len(blocks),
+                    conversation_id, MAX_AUTOSAVE_BLOCKS, len(items),
                 )
-                blocks = blocks[:MAX_AUTOSAVE_BLOCKS]
-            fences = {f.index: f for f in fenced_blocks(text)}
-            for index, name, body in blocks:
+                items = items[:MAX_AUTOSAVE_BLOCKS]
+            for what, ref, name, body in items:
                 try:
-                    run = await _run_of_message(db, conv, messages[origin_message(origins, fences[index].start)])
+                    if what == "fence":
+                        run = await _run_of_message(db, conv, messages[origin_message(origins, fences[ref].start)])
+                    else:
+                        run = await _run_of_draft(db, conv, ref)
                     if run is None or run.created_by is None:
                         continue
                     user = await db.get(User, run.created_by)
@@ -622,11 +791,12 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
                             version=True,
                             auto=True,
                             message=first,
-                            fence=index,
+                            fence=ref if what == "fence" else None,
+                            document_id=str(ref.id) if what == "draft" else None,
                         )
                     )
                 except Exception:  # noqa: BLE001 - one block never stops the others, nor the turn
-                    log.exception("autosave of block %s of conversation %s failed", index, conversation_id)
+                    log.exception("autosave of %s %s of conversation %s failed", what, name, conversation_id)
                     await db.rollback()
                     await db.refresh(conv)  # a rollback expires it
     except Exception:  # noqa: BLE001 - autosave never fails the turn

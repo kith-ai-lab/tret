@@ -5,6 +5,7 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import type { SaveFormat } from './deliverables'
+import { EditButton, EditSavedNote, FileEditor, useFileEdit } from './FileEditing'
 import { SaveToFolder } from './SaveToFolder'
 import './chat-thread.css'
 
@@ -29,6 +30,7 @@ export function DeliverableBlock({
 }) {
   const [copied, setCopied] = useState<'ok' | 'err' | null>(null)
   const timer = useRef<number | undefined>(undefined)
+  const edit = useFileEdit()
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
   const copy = async () => {
@@ -64,15 +66,31 @@ export function DeliverableBlock({
           Download .{format.ext}
         </button>
         {conversationId && messageIndex !== undefined && fence !== undefined && (
-          <SaveToFolder
-            filename={filename}
-            conversationId={conversationId}
-            messageIndex={messageIndex}
-            fence={fence}
-          />
+          <>
+            <SaveToFolder
+              filename={filename}
+              conversationId={conversationId}
+              messageIndex={messageIndex}
+              fence={fence}
+            />
+            <EditButton onClick={edit.start} disabled={edit.editing} />
+            <EditSavedNote saved={edit.saved} />
+          </>
         )}
       </div>
-      {children}
+      {edit.editing && conversationId && messageIndex !== undefined && fence !== undefined ? (
+        <FileEditor
+          filename={filename}
+          initialText={text}
+          conversationId={conversationId}
+          messageIndex={messageIndex}
+          fence={fence}
+          onClose={edit.close}
+          onSaved={edit.onSaved}
+        />
+      ) : (
+        children
+      )}
     </div>
   )
 }

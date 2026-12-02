@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from tret.services.energy_meter import EnergyMeter, MeterReading
 
 from tret.db.engine import get_session_factory
-from tret.db.models import Document, Harness, Pack, Project, Run, Workspace
+from tret.db.models import Document, Finding, Harness, Pack, Project, Run, Workspace
 from tret.adaptive import adaptive_of
 from tret.engine.compaction import (
     CompactionState,
@@ -42,6 +42,7 @@ from tret.engine.compaction import budget as context_budget
 from tret.engine.context import (
     TOKEN_ESTIMATOR,
     assemble_context,
+    member_edits_block,
     runtime_block,
     block_for,
     build_user_message,
@@ -358,6 +359,51 @@ async def _generated_document_ids(db, ctx) -> set[str]:
     except Exception:  # noqa: BLE001 - grounding must not fail the run over a lookup
         log.debug("generated-document lookup failed", exc_info=True)
         return set()
+
+
+async def _member_edits(db, conversation_id) -> list[tuple[str, str]]:
+    """`[(saved path or filename, original name)]`, newest first: the files the
+    member edited and saved from this conversation (a chat save carrying
+    `edited_by_member`, uploaded). Never fails the run."""
+    try:
+        # A savepoint, so a failed statement rolls back to here instead of
+        # aborting the run's transaction (Postgres).
+        async with db.begin_nested():
+            rows = (
+                await db.execute(
+                    select(Finding.payload, Finding.created_at)
+                    .join(Run, Run.id == Finding.run_id)
+                    .where(Run.conversation_id == conversation_id, Finding.schema_slug == "connected_write")
+                    .order_by(Finding.created_at.desc(), Finding.id)
+                )
+            ).all()
+        out: list[tuple[str, str, dict]] = []
+        for payload, _created in rows:
+            payload = payload or {}
+            if payload.get("saved_from") != "chat_save" or not payload.get("edited_by_member"):
+                continue
+            upload = payload.get("upload") or {}
+            if upload.get("status") != "uploaded":
+                continue
+            saved = upload.get("path") or payload.get("filename")
+            if saved:
+                out.append((str(saved), "", payload.get("edited_from") or {}))
+        doc_ids = {e[2]["document_id"] for e in out if e[2].get("document_id")}
+        names: dict[str, str] = {}
+        if doc_ids:
+            async with db.begin_nested():
+                found = await db.execute(
+                    select(Document.id, Document.filename).where(Document.id.in_([uuid.UUID(i) for i in doc_ids]))
+                )
+                for doc_id, filename in found.all():
+                    names[str(doc_id)] = filename
+        return [
+            (saved, names.get(str(src.get("document_id")), "") if src.get("document_id") else "a block of your reply")
+            for saved, _o, src in out
+        ]
+    except Exception:  # noqa: BLE001 - a note about edits must not fail the run
+        log.debug("member-edit lookup failed", exc_info=True)
+        return []
 
 
 def _evidence_without_analysis(messages: list[Msg]) -> list[Msg]:
@@ -2109,7 +2155,18 @@ class HarnessEngine:
         # (the model is unknown before), accounted like any other block, and
         # re-rendered by `_runtime_system` on every mid-run model switch.
         base_system = system
+        # The member-edits note, kept apart so the number check can leave it out: file
+        # names in it (years, `-v2`) must not count as number evidence.
+        member_edits_text = ""
         is_chat_run = run.task_type == "chat"
+        if is_chat_run and run.conversation_id is not None:
+            # Files the member edited and saved from this conversation: told once per
+            # run (not per model switch), so a follow-up starts from their version.
+            edits = member_edits_block(await _member_edits(db, run.conversation_id))
+            if edits is not None:
+                member_edits_text = f"\n\n{edits.text}"
+                base_system = f"{base_system}{member_edits_text}"
+                accounted = [*accounted, edits]
         model_pinned = bool((run.task_input or {}).get("_model_override"))
 
         def _runtime_system(model_id: str) -> str:
@@ -3156,8 +3213,9 @@ class HarnessEngine:
                         # numbers` excludes exactly that entry, so the reply
                         # is never checked against itself.
                         generated_ids = await _generated_document_ids(db, ctx)
+                        evidence_system = system.replace(member_edits_text, "", 1) if member_edits_text else system
                         evidence = evidence_numbers(
-                            system=system,
+                            system=evidence_system,
                             messages=messages,
                             task_input=run.task_input,
                             retrieved=ctx.retrieved_values,
@@ -3209,7 +3267,7 @@ class HarnessEngine:
                             # result: not wrong, but not vetted either.
                             "unvetted": _unvetted_figures(
                                 final_text,
-                                system=system,
+                                system=evidence_system,
                                 messages=messages,
                                 task_input=run.task_input,
                                 retrieved=ctx.retrieved_values,

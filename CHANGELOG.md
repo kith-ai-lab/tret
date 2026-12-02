@@ -62,6 +62,21 @@ for what to check on an existing install.
 
 ### Added
 
+- **Chat: files Tret drafts show under its reply.** Files written with `draft_file` used to stay
+  out of sight. Each reply now lists them under "Files Tret drafted", with Open (HTML only in the
+  sandboxed preview), Copy, Download, Save and Edit. `GET /api/chat/{id}` gives each assistant
+  message `drafted_files`, and the new `GET /api/documents/{id}/content` returns a drafted file's
+  bytes (generated documents only, always as an attachment, HTML as `text/plain`). `POST
+  /api/chat/{id}/files` takes `document_id` to save a draft, and cohort autosave saves a reply's
+  drafts too (unless that version is already saved or proposed). A second `create` with the same
+  name now starts a new draft version and keeps the earlier one, instead of replacing it.
+- **Chat: edit a file and save it as the next version.** An Edit button on file blocks and drafted
+  files opens the text in an editor. "Save as new version" sends it with `content` (plus `fence` or
+  `document_id`), approver role required, and it is always saved as the next `-vN`, never over the
+  original. The finding and the audit file next to it say a member edited it (the audit's grounding
+  is "not checked"). Later chat runs in that conversation are told which files the member edited
+  and to start from that version; the file names in that note never count as number-check evidence.
+
 - **"Send to tret" message action for Teams. Off by default.** With `TRET_TEAMS_BOT_MESSAGE_ACTION=true`
   (and the chat bot on), "..." > "Send to tret" on any Teams message opens a dialog; submitting starts
   a new tret session seeded with that message (quoted as material, not instructions), answered in the
@@ -514,6 +529,11 @@ for what to check on an existing install.
   to mention `submit_pairwise` and an edited one is left alone.
 
 ### Changed
+
+- **Cohort: long deliverables are built in parts.** The cohort guidance now says anything over about
+  1,500 words or with several sections is written with `draft_file` (create, then one section per
+  append) and never into the reply, and that helpers (`delegate_parallel`) gather the facts for
+  separate parts first. Helpers return text and cannot write files.
 
 - **Cohort: datasets and vetted methods are off.** Cohort runs no longer get `lookup_dataset` or
   `run_method` (nor `import_table` when the analysis lane is off), and the cohort prompts and
