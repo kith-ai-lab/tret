@@ -634,6 +634,17 @@ class Settings(BaseSettings):
     # localhost / 127.0.0.1 (compose passes a localhost default through, so the
     # URL alone cannot tell "left at the default" from "chosen").
     teams_bot_allow_local: bool = False
+    # The conversational bot: a message to the bot in a one-to-one chat becomes a
+    # turn in an ordinary tret chat session. Needs the bot itself enabled. Off:
+    # a message gets the short notice reply.
+    teams_bot_chat: bool = False
+    # The "Send to tret" message action: on any Teams message, "..." > "Send to
+    # tret" starts a tret session seeded with it; the answer arrives in the
+    # person's one-to-one chat with the bot. Needs the bot AND `teams_bot_chat`.
+    teams_bot_message_action: bool = False
+    # Hosts (and their subdomains) a Teams file attachment may be downloaded from.
+    # Empty = sharepoint.com.
+    teams_file_hosts: list[str] | None = Field(default=None, validate_default=True)
     # The Teams app (manifest) id; builds deep links into the personal tab.
     teams_manifest_id: str = ""
 
@@ -644,6 +655,20 @@ class Settings(BaseSettings):
         if value and not _GUID_RE.fullmatch(str(value)):
             raise ValueError(f"{info.field_name} {value!r} is not a GUID")
         return value
+
+    @field_validator("teams_file_hosts", mode="before")
+    @classmethod
+    def _parse_file_hosts(cls, value):
+        """Comma-separated plain hostnames; each is a trust decision about where
+        a download may come from, so anything but a hostname is an error."""
+        if value is None:
+            value = []
+        if isinstance(value, str):
+            value = [h.strip().lower() for h in value.split(",") if h.strip()]
+        for entry in value:
+            if not isinstance(entry, str) or not _BOT_HOST_RE.fullmatch(entry):
+                raise ValueError(f"teams_file_hosts entry {entry!r} is not a plain hostname")
+        return value or ["sharepoint.com"]
 
     @field_validator("teams_bot_service_hosts", mode="before")
     @classmethod

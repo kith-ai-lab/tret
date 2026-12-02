@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.api.auth import credential_version
-from tret.api.teams_auth import _find_identity
+from tret.api.teams_auth import _find_identity, teams_chat_enabled
 from tret.api.workspace import ROLE_RANK
 from tret.config import get_settings
 from tret.db.engine import get_db
@@ -98,6 +98,26 @@ async def messages(request: Request, db: AsyncSession = Depends(get_db)):
     if settings.teams_allowed_tenants and (tenant or "") not in settings.teams_allowed_tenants:
         return JSONResponse({})
     conversation = activity.get("conversation") if isinstance(activity.get("conversation"), dict) else {}
+    # Message-extension invokes arrive from ANY kind of conversation. They are
+    # handled before the personal-only filter and never create a conversation row.
+    if activity.get("type") == "invoke" and str(activity.get("name") or "").startswith(
+        ("composeExtension/", "composeExtensions/")
+    ):
+        from tret.api.teams_auth import teams_message_action_enabled
+
+        sender = activity.get("from") if isinstance(activity.get("from"), dict) else {}
+        object_id = sender.get("aadObjectId")
+        if not (teams_message_action_enabled(settings) and tenant and isinstance(object_id, str) and object_id.strip()):
+            return JSONResponse({})
+        from tret.services import lifecycle
+        from tret.teams import message_action
+
+        return JSONResponse(
+            await message_action.handle_invoke(
+                db, activity, (tenant, object_id.strip().lower()),
+                draining=lifecycle.is_draining(request.app),
+            )
+        )
     if conversation.get("conversationType") != "personal":
         return JSONResponse({})
     sender = activity.get("from") if isinstance(activity.get("from"), dict) else {}
@@ -110,7 +130,7 @@ async def messages(request: Request, db: AsyncSession = Depends(get_db)):
     handler = _ACTIVITY_HANDLERS.get(str(activity.get("type")))
     if handler is None:
         return JSONResponse({})
-    result = await handler(db, activity, who, conv_row, created_or_revived)
+    result = await handler(db, activity, who, conv_row, created_or_revived, request)
     return JSONResponse(result if result is not None else {})
 
 
@@ -200,13 +220,13 @@ async def _welcome(db, conv, who) -> None:
     await _reply(db, conv, cards.welcome_card(linked, label, cards.open_link(get_settings(), "/")))
 
 
-async def _on_installation_update(db, activity, who, conv, fresh):
+async def _on_installation_update(db, activity, who, conv, fresh, request):
     if activity.get("action") == "add" and fresh:
         await _welcome(db, conv, who)
     return None
 
 
-async def _on_conversation_update(db, activity, who, conv, fresh):
+async def _on_conversation_update(db, activity, who, conv, fresh, request):
     recipient = (activity.get("recipient") or {}).get("id")
     added = activity.get("membersAdded")
     bot_added = isinstance(added, list) and any(
@@ -217,7 +237,15 @@ async def _on_conversation_update(db, activity, who, conv, fresh):
     return None
 
 
-async def _on_message(db, activity, who, conv, fresh):
+async def _on_message(db, activity, who, conv, fresh, request):
+    if conv is not None and teams_chat_enabled(get_settings()):
+        from tret.services import lifecycle
+        from tret.teams import chat
+
+        await chat.handle_message(
+            db, activity, who, conv, is_draining=lambda: lifecycle.is_draining(request.app)
+        )
+        return None
     text = (
         "This chat sends you tret notifications and approval requests. "
         "Use the tret tab to work with your agents."
@@ -231,18 +259,26 @@ async def _on_message(db, activity, who, conv, fresh):
     return None
 
 
-async def _on_invoke(db, activity, who, conv, fresh):
+async def _on_invoke(db, activity, who, conv, fresh, request):
     handler = _INVOKE_HANDLERS.get(str(activity.get("name")))
-    return await handler(db, activity, who) if handler is not None else {}
+    return await handler(db, activity, who, conv) if handler is not None else {}
 
 
-async def _card_action(db: AsyncSession, activity: dict, who: tuple[str, str]) -> dict:
+async def _card_action(
+    db: AsyncSession, activity: dict, who: tuple[str, str], conv: TeamsConversation | None = None
+) -> dict:
     value = activity.get("value") if isinstance(activity.get("value"), dict) else {}
     action = value.get("action") if isinstance(value.get("action"), dict) else {}
     verb = action.get("verb")
+    data = action.get("data") if isinstance(action.get("data"), dict) else {}
+    if verb in ("chat.workspace", "chat.stop"):
+        if not teams_chat_enabled(get_settings()):
+            return {}
+        from tret.teams import chat
+
+        return await chat.handle_card_action(db, verb, data, who, conv)
     if verb not in ("finding.approve", "finding.reject"):
         return {}
-    data = action.get("data") if isinstance(action.get("data"), dict) else {}
     decision = "approve" if verb == "finding.approve" else "reject"
 
     ident = await _find_identity(db, *who)

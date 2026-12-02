@@ -85,6 +85,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--website-url", required=True, help="https URL of your website (required by Teams)")
     p.add_argument("--privacy-url", required=True, help="https URL of your privacy statement (required by Teams)")
     p.add_argument("--terms-url", required=True, help="https URL of your terms of use (required by Teams)")
+    p.add_argument(
+        "--chat",
+        action="store_true",
+        help="for the conversational bot (TRET_TEAMS_BOT_CHAT): let the bot receive files and list "
+        "its commands (help, new, workspace, stop). Needs --bot-id",
+    )
+    p.add_argument(
+        "--message-action",
+        action="store_true",
+        help="add the \"Send to tret\" message action (TRET_TEAMS_BOT_MESSAGE_ACTION). Needs "
+        "--bot-id and --chat",
+    )
     p.add_argument("--out", default="tret-teams.zip", help="output zip path (default: tret-teams.zip)")
     return p.parse_args(argv)
 
@@ -132,6 +144,10 @@ def build(args: argparse.Namespace) -> Path:
     except json.JSONDecodeError as exc:
         raise ValidationError(f"filled manifest is not valid JSON: {exc}") from exc
 
+    if args.chat and not args.bot_id:
+        raise ValidationError("--chat needs --bot-id")
+    if args.message_action and not (args.bot_id and args.chat):
+        raise ValidationError("--message-action needs --bot-id and --chat")
     if args.bot_id:
         manifest["bots"] = [
             {
@@ -141,6 +157,36 @@ def build(args: argparse.Namespace) -> Path:
                 "isNotificationOnly": False,
             }
         ]
+        if args.chat:
+            bot = manifest["bots"][0]
+            bot["supportsFiles"] = True
+            bot["commandLists"] = [
+                {
+                    "scopes": ["personal"],
+                    "commands": [
+                        {"title": "help", "description": "List the commands"},
+                        {"title": "new", "description": "Start a new session"},
+                        {"title": "workspace", "description": "Choose the workspace"},
+                        {"title": "stop", "description": "Stop the reply being written"},
+                    ],
+                }
+            ]
+        if args.message_action:
+            manifest["composeExtensions"] = [
+                {
+                    "botId": check_guid(args.bot_id, "--bot-id"),
+                    "commands": [
+                        {
+                            "id": "sendToTret",
+                            "type": "action",
+                            "title": "Send to tret",
+                            "description": "Start a tret session from this message",
+                            "context": ["message"],
+                            "fetchTask": True,
+                        }
+                    ],
+                }
+            ]
 
     limits = [
         ("name.short", manifest["name"]["short"], NAME_SHORT_MAX),

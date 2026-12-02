@@ -62,6 +62,19 @@ for what to check on an existing install.
 
 ### Added
 
+- **"Send to tret" message action for Teams. Off by default.** With `TRET_TEAMS_BOT_MESSAGE_ACTION=true`
+  (and the chat bot on), "..." > "Send to tret" on any Teams message opens a dialog; submitting starts
+  a new tret session seeded with that message (quoted as material, not instructions), answered in the
+  person's one-to-one chat with the bot and never in the source conversation. `build_package.py
+  --message-action` adds it to the manifest. `start_chat_turn` gained an `on_created` hook so the bot
+  records a run as started from Teams before it can settle.
+- **Chat with the Teams bot. Off by default.** With `TRET_TEAMS_BOT_CHAT=true`, a linked person's
+  message to the bot in a one-to-one chat becomes a turn in an ordinary tret chat session, and the
+  reply is streamed back (commands `help`, `new`, `workspace`, `stop`; attached files become
+  documents, from hosts in `TRET_TEAMS_FILE_HOSTS`). The chat routes' logic moved into shared
+  functions (`create_chat_session`, `start_chat_turn`, `store_document_file`, `cancel_run_for`); the
+  routes behave as before. One migration (`teams_conversations` gains workspace, session, active run).
+  `build_package.py --chat` adds file support and the command list. See [docs/teams.md](docs/teams.md).
 - **Teams notifications and approval cards. Off by default.** With an Azure Bot registered, tret
   sends approval requests, batch results and (optionally) chat run results as Adaptive Cards in a
   one-to-one Teams chat, and approvers can approve or reject from the card; their role is checked at

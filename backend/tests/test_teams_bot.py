@@ -133,6 +133,11 @@ def _bot_client(world, monkeypatch, **env):
     monkeypatch.delenv("TRET_TEAMS_MANIFEST_ID", raising=False)
     notifications.clear_sinks()
     connector.reset_state()
+    from tret.teams import chat as _chat
+
+    _chat._seen.clear()  # redelivery memory and live-run marks belong to one test
+    _chat._live.clear()
+    _chat._starting.clear()
     base = {"TEAMS_BOT_SECRET": "test-secret", "TEAMS_BOT_APP_ID": BOT_APP, "TEAMS_BOT_TENANT_ID": TENANT}
     base.update(env)
     return _build_client(world, monkeypatch, **base)

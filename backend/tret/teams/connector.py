@@ -292,7 +292,9 @@ def _error_for(response: httpx.Response) -> ConnectorError:
     return ConnectorError(status, f"http_{status}")
 
 
-async def _call(method: str, service_url: str, path: str, activity: dict) -> httpx.Response:
+async def _call(
+    method: str, service_url: str, path: str, activity: dict, *, max_attempts: int = MAX_ATTEMPTS
+) -> httpx.Response:
     settings = get_settings()
     # Immediately before the token is attached: never to a host outside the list.
     if not service_url_allowed(service_url, settings):
@@ -300,12 +302,12 @@ async def _call(method: str, service_url: str, path: str, activity: dict) -> htt
     url = _norm_url(service_url) + path
     refreshed = False
     rejected: str | None = None
-    for attempt in range(MAX_ATTEMPTS):
+    for attempt in range(max_attempts):
         token = await bot_token(settings, rejected=rejected)
         rejected = None  # a refresh is forced only for the attempt right after a 401
         response = await _http(method, url, json=activity, headers={"Authorization": f"Bearer {token}"})
         if response.status_code == 429:
-            if attempt + 1 >= MAX_ATTEMPTS:
+            if attempt + 1 >= max_attempts:
                 raise ConnectorError(429, "rate_limited")
             try:
                 delay = float(response.headers.get("Retry-After", "1"))
@@ -323,9 +325,16 @@ async def _call(method: str, service_url: str, path: str, activity: dict) -> htt
     raise ConnectorError(429, "rate_limited")
 
 
-async def send_activity(service_url: str, conversation_id: str, activity: dict) -> str:
+STREAM_MAX_ATTEMPTS = 2  # one try and one retry: a streaming request is never retried more
+
+
+async def send_activity(
+    service_url: str, conversation_id: str, activity: dict, *, max_attempts: int = MAX_ATTEMPTS
+) -> str:
+    """POST an activity; returns its id. `max_attempts` bounds the retries on 429
+    (streaming requests pass `STREAM_MAX_ATTEMPTS`)."""
     path = f"/v3/conversations/{quote(conversation_id, safe='')}/activities"
-    response = await _call("POST", service_url, path, activity)
+    response = await _call("POST", service_url, path, activity, max_attempts=max_attempts)
     try:
         return str(response.json().get("id") or "")
     except (ValueError, AttributeError):

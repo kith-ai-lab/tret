@@ -357,6 +357,9 @@ services:
       TRET_TEAMS_BOT_SERVICE_HOSTS: ${TRET_TEAMS_BOT_SERVICE_HOSTS:-}
       TRET_TEAMS_MANIFEST_ID: ${TRET_TEAMS_MANIFEST_ID:-}
       TRET_TEAMS_BOT_ALLOW_LOCAL: ${TRET_TEAMS_BOT_ALLOW_LOCAL:-false}
+      TRET_TEAMS_BOT_CHAT: ${TRET_TEAMS_BOT_CHAT:-false}
+      TRET_TEAMS_BOT_MESSAGE_ACTION: ${TRET_TEAMS_BOT_MESSAGE_ACTION:-false}
+      TRET_TEAMS_FILE_HOSTS: ${TRET_TEAMS_FILE_HOSTS:-}
       # Hosts allowed to frame the app. This reaches the backend's own
       # responses only: the frontend container sends fixed headers from
       # frontend/nginx.conf, so a Teams tab on this layout also needs that

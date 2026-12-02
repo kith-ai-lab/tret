@@ -179,6 +179,16 @@ def teams_bot_enabled(settings: Settings) -> bool:
     return settings.teams_bot_allow_local and host in ("localhost", "127.0.0.1", "::1")
 
 
+def teams_chat_enabled(settings: Settings) -> bool:
+    """The conversational bot: needs the bot itself and `TRET_TEAMS_BOT_CHAT`."""
+    return settings.teams_bot_chat and teams_bot_enabled(settings)
+
+
+def teams_message_action_enabled(settings: Settings) -> bool:
+    """The "Send to tret" message action: needs the chat bot and its own switch."""
+    return settings.teams_bot_message_action and teams_chat_enabled(settings)
+
+
 def bot_app_id(settings: Settings) -> str:
     """The bot's Entra application id: its own setting, else the tab's."""
     return (settings.teams_bot_app_id.strip() or settings.teams_client_id.strip()).lower()

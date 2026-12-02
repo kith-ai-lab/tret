@@ -406,6 +406,14 @@ async def lifespan(app: FastAPI):
             await collections_service.launch_auto_resumed()
         except Exception:  # noqa: BLE001
             log.warning("batch auto-resume skipped", exc_info=True)
+    from tret.api.teams_auth import teams_chat_enabled
+
+    if teams_chat_enabled(get_settings()):
+        from tret.teams import chat as teams_chat_startup
+
+        removed = await asyncio.to_thread(teams_chat_startup.cleanup_stale_temp_files)
+        if removed:
+            log.info("removed %d stale Teams file temp file(s)", removed)
     log.info("tret is ready")
     try:
         yield
@@ -468,6 +476,9 @@ async def lifespan(app: FastAPI):
         from tret.services import notifications
 
         await notifications.drain(5.0)
+        from tret.teams import chat as teams_chat
+
+        await teams_chat.drain_bridges(2.0)
         # Release last: a process that never actually held the lock (SQLite,
         # TRET_INSTANCE_LOCK=off, or a `warn` that lost the race) closes
         # nothing here — see InstanceLock.release.
