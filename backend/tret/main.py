@@ -464,6 +464,10 @@ async def lifespan(app: FastAPI):
                     ),
                     get_settings().shutdown_drain_seconds,
                 )
+        # Cards for events the drain above just produced (a run settling).
+        from tret.services import notifications
+
+        await notifications.drain(5.0)
         # Release last: a process that never actually held the lock (SQLite,
         # TRET_INSTANCE_LOCK=off, or a `warn` that lost the race) closes
         # nothing here — see InstanceLock.release.
@@ -519,6 +523,16 @@ def create_app() -> FastAPI:
         from tret.api import teams_auth as teams_auth_api
 
         app.include_router(teams_auth_api.router)
+    # Teams bot (notifications and approval cards): its endpoint and its
+    # notification sink exist only when the bot secret, client id and app URL are set.
+    from tret.api.teams_auth import teams_bot_enabled
+
+    if teams_bot_enabled(get_settings()):
+        from tret.api import teams_bot as teams_bot_api
+        from tret.teams import notify as teams_notify
+
+        app.include_router(teams_bot_api.router)
+        teams_notify.register()
     app.include_router(analytics.router)
     app.include_router(chat.router)
     app.include_router(chat_files_api.router)

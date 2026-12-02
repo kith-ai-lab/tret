@@ -66,6 +66,20 @@ export interface AuthConfig {
   edition?: 'standard' | 'cohort'
   /** The server accepts Microsoft Teams tab sign-in (`/api/auth/teams/*`). */
   teams_enabled?: boolean
+  /** The Teams bot (notifications and approval cards) is configured. */
+  teams_bot_enabled?: boolean
+}
+
+/** GET/PUT /api/auth/teams/notifications — the person's Teams notification switches. */
+export interface TeamsNotifyPrefs {
+  approvals: boolean
+  batch_finished: boolean
+  run_finished: boolean
+}
+export interface TeamsNotifications {
+  bot_enabled: boolean
+  installed: boolean
+  prefs: TeamsNotifyPrefs
 }
 
 /** GET /api/auth/teams/link — whether this tret account is connected to a
@@ -5122,6 +5136,9 @@ export const api = {
       body,
     }),
   teamsUnlink: () => sessionRequest<void>('/auth/teams/link', 'DELETE'),
+  teamsNotifications: () => request<TeamsNotifications>('/auth/teams/notifications'),
+  setTeamsNotifications: (prefs: Partial<TeamsNotifyPrefs>) =>
+    request<TeamsNotifications>('/auth/teams/notifications', { method: 'PUT', body: prefs }),
   acceptInvite: (token: string) =>
     // Mirrors switch_workspace, by design (backend: api/workspaces.py
     // ::accept_invite): joins + switches to the invited workspace and

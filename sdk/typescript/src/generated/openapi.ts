@@ -4781,6 +4781,11 @@ export interface components {
             /** Oidc Login Url */
             oidc_login_url?: string | null;
             /**
+             * Teams Bot Enabled
+             * @default false
+             */
+            teams_bot_enabled: boolean;
+            /**
              * Teams Enabled
              * @default false
              */

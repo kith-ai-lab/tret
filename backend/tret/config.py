@@ -33,6 +33,8 @@ _EGRESS_ALIASES = {
 
 # Microsoft Entra tenant ids are GUIDs.
 _GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# A plain hostname: dotted labels only, no scheme, wildcard, port or path.
+_BOT_HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 # One CSP host-source: optional https:// scheme, optional leading wildcard label,
 # a dotted hostname, optional port. See Settings._parse_frame_ancestors.
 _FRAME_ANCESTOR_RE = re.compile(r"(https://)?(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?")
@@ -611,6 +613,55 @@ class Settings(BaseSettings):
             if not _GUID_RE.fullmatch(str(entry)):
                 raise ValueError(f"{info.field_name} entry {entry!r} is not a GUID")
         return value
+
+    # ── Microsoft Teams bot: notifications and approval cards (tret/teams/) ───
+    # The same Entra app as the tab (or its own) also registered as an Azure
+    # Bot. ON only when the bot secret, the tab's client id AND `app_url` are all
+    # set (`teams_auth.teams_bot_enabled`); with any of them empty no
+    # `/api/teams/messages` route exists, no outbound call is made and no
+    # notification sink is registered.
+    teams_bot_secret: str = ""
+    # The bot's Entra app (client) id. Empty = `teams_client_id`.
+    teams_bot_app_id: str = ""
+    # Tenant the bot's own token request goes to (a single-tenant bot's home
+    # tenant). Empty = the literal `botframework.com` authority (legacy
+    # multi-tenant bots).
+    teams_bot_tenant_id: str = ""
+    # The only hosts the bot may call or accept as an activity's `serviceUrl`.
+    # Empty = the Teams public-cloud service.
+    teams_bot_service_hosts: list[str] | None = Field(default=None, validate_default=True)
+    # Development only: let the bot run with a non-https `TRET_APP_URL` on
+    # localhost / 127.0.0.1 (compose passes a localhost default through, so the
+    # URL alone cannot tell "left at the default" from "chosen").
+    teams_bot_allow_local: bool = False
+    # The Teams app (manifest) id; builds deep links into the personal tab.
+    teams_manifest_id: str = ""
+
+    @field_validator("teams_bot_app_id", "teams_bot_tenant_id", "teams_manifest_id", mode="before")
+    @classmethod
+    def _parse_bot_guid(cls, value, info):
+        value = (value or "").strip().lower() if isinstance(value, str) or value is None else value
+        if value and not _GUID_RE.fullmatch(str(value)):
+            raise ValueError(f"{info.field_name} {value!r} is not a GUID")
+        return value
+
+    @field_validator("teams_bot_service_hosts", mode="before")
+    @classmethod
+    def _parse_bot_service_hosts(cls, value):
+        """Comma-separated plain hostnames (no scheme, wildcard, port or path):
+        each is a host the bot's bearer token may be sent to, so anything fancier
+        is a configuration error rather than something to interpret."""
+        if value is None:
+            value = []
+        if isinstance(value, str):
+            value = [h.strip().lower() for h in value.split(",") if h.strip()]
+        for entry in value:
+            if not isinstance(entry, str) or not _BOT_HOST_RE.fullmatch(entry):
+                raise ValueError(
+                    f"teams_bot_service_hosts entry {entry!r} is not a plain hostname "
+                    "(no scheme, wildcard, port or path)"
+                )
+        return value or ["smba.trafficmanager.net"]
 
     @field_validator("frame_ancestors", mode="before")
     @classmethod

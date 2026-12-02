@@ -414,6 +414,12 @@ def _teams_enabled(settings: Settings) -> bool:
     return teams_enabled(settings)
 
 
+def _teams_bot_enabled(settings: Settings) -> bool:
+    from tret.api.teams_auth import teams_bot_enabled  # lazy: teams_auth imports this module
+
+    return teams_bot_enabled(settings)
+
+
 class AuthConfigOut(BaseModel):
     auth_mode: str
     oidc_configured: bool
@@ -423,6 +429,8 @@ class AuthConfigOut(BaseModel):
     edition: str = "standard"
     # Whether the Microsoft Teams tab sign-in is configured (api/teams_auth.py).
     teams_enabled: bool = False
+    # Whether the Teams bot (notifications and approval cards) is configured.
+    teams_bot_enabled: bool = False
 
 
 @router.get("/config", response_model=AuthConfigOut)
@@ -443,6 +451,7 @@ async def auth_config():
         oidc_login_url="/api/auth/oidc/login" if configured else None,
         edition=settings.edition,
         teams_enabled=_teams_enabled(settings),
+        teams_bot_enabled=_teams_bot_enabled(settings),
     )
 
 

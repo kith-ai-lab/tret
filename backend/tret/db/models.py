@@ -126,7 +126,75 @@ class ExternalIdentity(Base):
     # (password changed, sessions revoked) deletes the row and makes the person
     # connect again — see api/teams_auth.py::exchange_session.
     linked_cv: Mapped[str] = mapped_column(Text, nullable=False)
+    # Which Teams notifications this person wants (api/teams_auth.py): any of
+    # {"approvals", "batch_finished", "run_finished"} -> bool. Null = the
+    # defaults (`teams.prefs.DEFAULT_PREFS`); a key missing from the dict also
+    # takes its default.
+    notify_prefs: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = created_at_col()
+
+
+class TeamsConversation(Base):
+    """The one-to-one Teams chat between the tret bot and one Microsoft account
+    (`tret/teams/`). Keyed by the Entra identity (`tenant_id`, `user_object_id`),
+    NOT by a tret user: a person can install the Teams app before they have
+    linked a tret account, and the row has to exist for the card that arrives
+    after they do. `service_url` is where Microsoft says to send this
+    conversation's activities; it is re-checked against
+    `TRET_TEAMS_BOT_SERVICE_HOSTS` before every send. `installed=false` after the
+    person removed the app or blocked the bot.
+    """
+
+    __tablename__ = "teams_conversations"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "user_object_id", "conversation_type",
+            name="uq_teams_conversations_identity",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    user_object_id: Mapped[str] = mapped_column(Text, nullable=False)
+    # The `29:...` Teams user id (display/addressing only; never an identity).
+    teams_user_id: Mapped[str | None] = mapped_column(Text)
+    conversation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    service_url: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_type: Mapped[str] = mapped_column(Text, nullable=False, default="personal")
+    installed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = created_at_col()
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class TeamsCard(Base):
+    """One card tret posted into a `TeamsConversation` for one tret user, kept so
+    it can be updated in place (an approval card becomes a decided card; a batch
+    card is refreshed instead of repeated). `(kind, ref_id, user_id)` is unique:
+    the row is created BEFORE the send, so two concurrent notifiers cannot both
+    post. `kind`: approval | batch | run | overflow. `state`: open | decided | sent.
+    """
+
+    __tablename__ = "teams_cards"
+    __table_args__ = (
+        UniqueConstraint("kind", "ref_id", "user_id", name="uq_teams_cards_ref_user"),
+        Index("ix_teams_cards_kind_ref", "kind", "ref_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    # A finding / batch / run id, as text.
+    ref_id: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    teams_conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    # The Bot Framework activity id; empty until the send returns it.
+    activity_id: Mapped[str | None] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(Text, nullable=False, default="open")
+    created_at: Mapped[datetime] = created_at_col()
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow, nullable=False)
 
 
 # Workspace membership roles, ranked weakest to strongest. Kept here (not just
@@ -1464,6 +1532,9 @@ class Approval(Base):
     purpose: Mapped[str] = mapped_column(
         Text, nullable=False, default="review", server_default="review"
     )
+    # Where the decision was made: null = in the tret app (or by an API client),
+    # "teams" = from an approval card in Microsoft Teams (tret/api/teams_bot.py).
+    channel: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = created_at_col()
 
 

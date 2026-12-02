@@ -4,6 +4,7 @@
 
 import { LIGHT_ONLY } from '../brand'
 import { cleanLinkHints, type LinkHints } from './linkParams'
+import { safeSubPagePath } from './subPage'
 import {
   clearTeamsSession,
   refreshTeamsSession,
@@ -69,6 +70,25 @@ async function followHostTheme(teams: TeamsJs): Promise<void> {
     teams.app.registerOnThemeChangeHandler((theme) => applyTeamsTheme(theme))
   } catch {
     /* no context: keep whatever the page already has */
+  }
+}
+
+const SUBPAGE_FLAG_KEY = 'tret-subpage-applied'
+
+/** A card deep link carries the path to show in `page.subPageId`. Applied once
+ *  per tab session, at startup, before the router mounts, so the SPA opens on
+ *  it; later reloads and in-app navigation keep wherever the person went. */
+async function followSubPage(teams: TeamsJs): Promise<void> {
+  try {
+    if (sessionStorage.getItem(SUBPAGE_FLAG_KEY) === '1') return
+    const context = await teams.app.getContext()
+    const path = safeSubPagePath(context.page?.subPageId)
+    if (path) {
+      sessionStorage.setItem(SUBPAGE_FLAG_KEY, '1')
+      window.history.replaceState(null, '', path)
+    }
+  } catch {
+    /* no context or storage blocked: open on the home page */
   }
 }
 
@@ -232,5 +252,6 @@ export async function initTeams(): Promise<TeamsInit> {
   teams.app.notifyAppLoaded()
   teams.app.notifySuccess()
   await followHostTheme(teams)
+  await followSubPage(teams)
   return establishSession(teams)
 }

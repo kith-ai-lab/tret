@@ -501,6 +501,7 @@ def test_the_detail_view_reports_the_recorded_approver(client, db, draft, people
             "approver_id": str(people["approver"].id),
             "note": "ok",
             "purpose": "review",
+            "channel": None,
             "created_at": None,
         }
     ]
