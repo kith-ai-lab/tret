@@ -286,6 +286,12 @@ until you set the bot secret.
 document text or model output. Teams keeps cards in your tenant, so tret keeps
 them short.
 
+Names and titles in a card are cleaned: Markdown, link syntax and web addresses
+are removed, and an invisible zero-width space follows each dot inside a word
+(except between digits), so Teams does not turn something like a host name into
+a link. The text reads as typed. If you copy it, the invisible character comes
+along.
+
 **Who gets a card.** A person gets a card only if they have installed the app
 themselves, have connected their Microsoft account in the tab, are active, and
 are a current member of the workspace. Approval requests go to approvers and

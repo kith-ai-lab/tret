@@ -661,6 +661,7 @@ for what to check on an existing install.
 
 ### Fixed
 
+- **Teams display fixes.** The bot's `help` reply is now a card with one line per command (the text had been run together). The welcome card names the tret account ("Connected to tret as ...") instead of the Microsoft sign-in name, and says whether the bot sends notifications only or chats. Inside dark-mode Teams the tab now follows the host theme, including on the Kith Climate build, whose light-only brand layer is set aside while the host is dark.
 - **Stop ends a run promptly.** Cancelling used to take effect only between model calls, so a
   reply already streaming ran to its output limit and its tool calls still executed. The engine
   now checks inside the stream and before each tool call; remaining calls are recorded as not run,

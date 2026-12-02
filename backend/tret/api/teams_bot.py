@@ -201,7 +201,8 @@ async def _linked_label(db: AsyncSession, who: tuple[str, str]) -> tuple[bool, s
         return False, None
     user = await db.get(User, ident.user_id)
     ok = user is not None and not user.disabled and ident.linked_cv == credential_version(user)
-    return ok, ident.label
+    # The tret account, not the Microsoft sign-in name: that is what they know it as.
+    return ok, ((user.display_name or user.email) if user is not None else None)
 
 
 async def _reply(db: AsyncSession, conv: TeamsConversation | None, card: dict) -> None:
@@ -217,7 +218,11 @@ async def _reply(db: AsyncSession, conv: TeamsConversation | None, card: dict) -
 
 async def _welcome(db, conv, who) -> None:
     linked, label = await _linked_label(db, who)
-    await _reply(db, conv, cards.welcome_card(linked, label, cards.open_link(get_settings(), "/")))
+    settings = get_settings()
+    await _reply(
+        db, conv,
+        cards.welcome_card(linked, label, cards.open_link(settings, "/"), chat=teams_chat_enabled(settings)),
+    )
 
 
 async def _on_installation_update(db, activity, who, conv, fresh, request):

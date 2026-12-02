@@ -145,7 +145,8 @@ def _finish_runs(world):
 
 
 def _sent_text(ms) -> str:
-    return json.dumps([json.loads(c.request.content) for c in ms.send.calls])
+    # The sanitiser's invisible U+200B (after dots inside words) is taken out for readability.
+    return json.dumps([json.loads(c.request.content) for c in ms.send.calls]).replace("\\u200b", "")
 
 
 # ── message handling ─────────────────────────────────────────────────────────
@@ -192,10 +193,36 @@ def test_the_next_message_reuses_the_session_and_new_starts_another(client, worl
     assert len(_rows(world, Conversation)) == 2
 
 
-def test_help_lists_the_commands(client, ms, bridges):
+def test_help_is_a_card_with_one_fact_per_command(client, ms, bridges):
     _msg(client, "Help")
-    text = _sent_text(ms)
-    assert all(word in text for word in ("help", "new", "workspace", "stop")) and bridges == []
+    card = json.loads(ms.send.calls[0].request.content)["attachments"][0]["content"]
+    intro, facts = card["body"]
+    assert intro["text"] == "Send a message to talk to your agent. To use a command, send the word on its own."
+    assert facts["type"] == "FactSet"
+    assert [f["title"] for f in facts["facts"]] == ["help", "new", "workspace", "stop"]
+    assert all(f["value"] and "\n" not in f["value"] for f in facts["facts"]) and bridges == []
+
+
+def test_the_welcome_names_the_tret_account_and_says_what_is_on(client, world, ms, bridges):
+    _post(client, _activity("installationUpdate", action="add", oid="77777777-1111-4111-8111-777777777777"))
+    assert "connect your account" in _sent_text(ms)  # not linked: only the link card
+    ms.send.calls.reset()
+    uid = world.add_user("pat@example.com")
+    world.link(uid, oid="88888888-1111-4111-8111-888888888888")
+    _post(client, _activity("installationUpdate", action="add", oid="88888888-1111-4111-8111-888888888888"))
+    assert "Connected to tret as Alice. Send a message here to talk to your agent, or type help." in _sent_text(ms)
+
+
+def test_clean_identity_keeps_dots_and_nothing_dangerous():
+    from tret.teams import cards
+
+    assert cards.clean_identity("pat.lee@example.com") == "pat.lee@example.com"
+    assert cards.clean_identity("first_last@example.com") == "first_last@example.com"
+    assert cards.clean_identity("Pat [click](https://evil.example) _x_ *b*") == "Pat click x b"
+    assert "://" not in cards.clean_identity("see https://evil.example/x") and "evil" not in cards.clean_identity("see https://evil.example/x")
+    assert cards.clean_identity("a\u202eb\u200bc\nd") == "abc d"
+    assert len(cards.clean_identity("n" * 500)) == 100
+    assert cards.clean_identity(None) == ""
 
 
 def test_a_very_long_message_is_refused(client, world, ms, bridges):
@@ -373,7 +400,7 @@ def test_an_allowed_file_becomes_a_document_on_the_turn(client, world, ms, bridg
 def test_a_bad_download_address_is_refused_without_a_run(client, world, ms, bridges, url):
     route = ms.get(url__regex=r".*").mock(return_value=httpx.Response(200, content=b"x"))
     _msg(client, "read this", attachments=[_file(url=url)])
-    assert not route.calls and "I could not read notes . txt" in _sent_text(ms)
+    assert not route.calls and "I could not read notes.txt" in _sent_text(ms)
     assert _rows(world, Run) == [] and bridges == []
 
 
@@ -833,7 +860,7 @@ def test_a_download_host_that_resolves_privately_is_refused(client, world, ms, b
     monkeypatch.setattr(guard, "_resolve", private)
     route = ms.get(url__regex=rf"https://{FILE_HOST}/.*").mock(return_value=httpx.Response(200, content=b"x"))
     _msg(client, "read this", attachments=[_file()])
-    assert not route.calls and "I could not read notes . txt" in _sent_text(ms)
+    assert not route.calls and "I could not read notes.txt" in _sent_text(ms)
     assert _rows(world, Run) == [] and _rows(world, Document) == []
 
 
@@ -1046,7 +1073,7 @@ def test_files_are_stored_all_or_nothing(client, world, ms, bridges):
     ms.get(url__regex=rf"https://{FILE_HOST}/b.*").mock(return_value=httpx.Response(200, content=b""))  # cannot be stored
     _msg(client, "read these", attachments=[
         _file("a.txt", url=f"https://{FILE_HOST}/a.txt"), _file("b.txt", url=f"https://{FILE_HOST}/b.txt")])
-    assert _rows(world, Document) == [] and _rows(world, Run) == [] and "b . txt" in _sent_text(ms)
+    assert _rows(world, Document) == [] and _rows(world, Run) == [] and "b.txt" in _sent_text(ms)
 
 
 def test_a_failed_download_stores_nothing(client, world, ms, bridges):
