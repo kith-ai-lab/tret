@@ -4780,6 +4780,11 @@ export interface components {
             oidc_configured: boolean;
             /** Oidc Login Url */
             oidc_login_url?: string | null;
+            /**
+             * Teams Enabled
+             * @default false
+             */
+            teams_enabled: boolean;
         };
         /** AuthorizeBody */
         AuthorizeBody: {

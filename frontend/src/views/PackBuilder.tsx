@@ -22,6 +22,7 @@ import { MarkdownDoc } from '../components/shared/MarkdownDoc'
 import { Modal } from '../components/shared/Modal'
 import { type Column, MonoTable, QueryError } from '../components/shared/MonoTable'
 import { StatusBadge } from '../components/shared/StatusBadge'
+import { DownloadLink } from '../teams/DownloadLink'
 
 /** The in-app pack builder (Plan Phase D+E): drafts live in a `DraftPack` DB
  *  row, edited here as plain client state and PATCHed to the server on a
@@ -354,9 +355,9 @@ function DraftEditor({ draft, onDeleted }: { draft: DraftDetail; onDeleted: () =
           >
             {testInstallMutation.isPending ? 'Installing…' : 'Test install'}
           </button>
-          <a className="btn" href={api.draftExportUrl(draft.id)}>
+          <DownloadLink className="btn" href={api.draftExportUrl(draft.id)}>
             Export .tar.gz
-          </a>
+          </DownloadLink>
           {submissionsQuery.isSuccess && (
             <button
               type="button"

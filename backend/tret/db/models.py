@@ -93,6 +93,42 @@ class User(Base):
     created_at: Mapped[datetime] = created_at_col()
 
 
+class ExternalIdentity(Base):
+    """A sign-in identity at an external provider linked to one tret user —
+    today only `provider="entra"` (the Microsoft Teams tab; see
+    api/teams_auth.py). Distinct from `User.oidc_sub`, which is the single
+    interactive-login subject: this lets a person who signs in with a
+    password still be recognised by Teams.
+
+    `(tenant_id, subject)` is the identity — Entra's `tid` and the account's
+    object id `oid`, both immutable. `label` (the account name at link time) is
+    display-only and never consulted for authentication, since a UPN or email
+    can be reassigned. One identity per user per provider; one tret user per
+    identity.
+    """
+
+    __tablename__ = "external_identities"
+    __table_args__ = (
+        UniqueConstraint("provider", "tenant_id", "subject", name="uq_external_identities_subject"),
+        UniqueConstraint("user_id", "provider", name="uq_external_identities_user_provider"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    label: Mapped[str | None] = mapped_column(Text)
+    # `credential_version(user)` when the identity was linked. A Teams sign-in
+    # whose row no longer matches the user's current credential version
+    # (password changed, sessions revoked) deletes the row and makes the person
+    # connect again — see api/teams_auth.py::exchange_session.
+    linked_cv: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = created_at_col()
+
+
 # Workspace membership roles, ranked weakest to strongest. Kept here (not just
 # in api/workspace.py) because it is schema-adjacent vocabulary the membership
 # table's `role` column is constrained to, the same way Run.status values are

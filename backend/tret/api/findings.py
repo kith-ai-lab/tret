@@ -1285,7 +1285,13 @@ async def export_deliverable(
         return HTMLResponse(
             data.decode("utf-8"),
             headers={
-                "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+                # `frame-ancestors 'none'` is explicit because this route's own CSP
+                # replaces the middleware's, and the middleware's `X-Frame-Options:
+                # DENY` is dropped when `TRET_FRAME_ANCESTORS` lets a host (Teams)
+                # embed the app — the export must stay unframeable either way.
+                "Content-Security-Policy": (
+                    "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+                ),
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
             },

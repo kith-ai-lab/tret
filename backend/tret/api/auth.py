@@ -218,7 +218,19 @@ def credential_version(user: User) -> str:
     return hashlib.sha256(f"{user.password_hash or ''}|{epoch}".encode()).hexdigest()[:16]
 
 
-def _issue_session(response: Response, user: User, wid: uuid.UUID | None = None) -> None:
+def _issue_session(
+    response: Response, user: User, wid: uuid.UUID | None = None, *, request: Request
+) -> None:
+    """Set the 14-day session cookie. `request` is required (not optional) so
+    every call site has to say which request it is answering: a request
+    authenticated by a Teams session token (`auth_via == "teams"`) never gets a
+    cookie, otherwise a 1-hour `tts_` credential could be traded for a 14-day
+    one by any endpoint that re-mints the session (switch workspace, create or
+    archive a team, accept an invite, change password). Those endpoints still
+    work for a Teams session; the tab tracks its workspace with the
+    `X-Tret-Workspace` header instead of a cookie `wid`."""
+    if _via_teams(request):
+        return
     payload: dict = {"uid": str(user.id), "cv": credential_version(user)}
     if wid is not None:
         payload["wid"] = str(wid)
@@ -233,12 +245,24 @@ def _issue_session(response: Response, user: User, wid: uuid.UUID | None = None)
     )
 
 
+def _via_teams(request: Request) -> bool:
+    """Whether this request was authenticated by a Teams session token
+    (`teams_auth.authenticate_teams_session` marks it). Tolerates a request
+    object with no `state`, which some unit tests pass to the dependencies."""
+    return getattr(getattr(request, "state", None), "auth_via", None) == "teams"
+
+
 def _session_payload(request: Request) -> dict | None:
     """The signed cookie's payload, or None if there is none / it does not
     verify / it does not have the expected shape. Shared with
     api/workspace.py::current_workspace, which reads `wid` out of the same
     payload `current_user` below already validated for `uid`/`cv`.
     """
+    if _via_teams(request):
+        # A request authenticated by a Teams session token ignores any cookie
+        # it also carries: a cookie for user A beside a Teams token for user B
+        # must not pick A's workspace for B.
+        return None
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return None
@@ -252,6 +276,20 @@ def _session_payload(request: Request) -> dict | None:
 
 
 async def current_user(request: Request, db: AsyncSession = Depends(get_db)) -> User:
+    # A Microsoft Teams tab session (api/teams_auth.py): an `Authorization:
+    # Bearer tts_...` credential, honoured only once an operator has set
+    # `TRET_TEAMS_CLIENT_ID`. Checked first and *even with a cookie present* —
+    # inside the Teams iframe a stale or third-party cookie must not shadow the
+    # credential the tab deliberately sent. Anything else (no header, another
+    # scheme, a bearer without the prefix, Teams disabled) falls through to the
+    # logic below untouched. Imported lazily: teams_auth imports this module.
+    scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() == "bearer" and credential.startswith("tts_"):
+        from tret.api.teams_auth import authenticate_teams_session, teams_enabled
+
+        settings = get_settings()
+        if teams_enabled(settings):
+            return await authenticate_teams_session(request, credential, db, settings)
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         # No session cookie: the only other door in is a bearer access token,
@@ -370,6 +408,12 @@ def _oidc_logout_url(settings: Settings, request: Request) -> str | None:
     )
 
 
+def _teams_enabled(settings: Settings) -> bool:
+    from tret.api.teams_auth import teams_enabled  # lazy: teams_auth imports this module
+
+    return teams_enabled(settings)
+
+
 class AuthConfigOut(BaseModel):
     auth_mode: str
     oidc_configured: bool
@@ -377,6 +421,8 @@ class AuthConfigOut(BaseModel):
     # The deployment default UI edition (a workspace may override it; see
     # `UserOut.edition`).
     edition: str = "standard"
+    # Whether the Microsoft Teams tab sign-in is configured (api/teams_auth.py).
+    teams_enabled: bool = False
 
 
 @router.get("/config", response_model=AuthConfigOut)
@@ -396,6 +442,7 @@ async def auth_config():
         oidc_configured=configured,
         oidc_login_url="/api/auth/oidc/login" if configured else None,
         edition=settings.edition,
+        teams_enabled=_teams_enabled(settings),
     )
 
 
@@ -558,7 +605,7 @@ async def login(
     )
     preferred_wid = redeemed or _wid_from_cookie(request)
     user_out = await _user_out(user, db, preferred_wid=preferred_wid)
-    _issue_session(response, user, wid=user_out.current_workspace_id)
+    _issue_session(response, user, wid=user_out.current_workspace_id, request=request)
     return user_out
 
 
@@ -585,9 +632,22 @@ def _wid_from_cookie(request: Request) -> uuid.UUID | None:
         return None
 
 
+def _wid_from_request(request: Request) -> uuid.UUID | None:
+    """The workspace the caller selected: the cookie's `wid`, or — for a Teams
+    session, which has no cookie of its own — the `X-Tret-Workspace` header.
+    Not yet checked against memberships; `_resolve_workspaces` does that and
+    falls back to the default for a non-member or malformed value."""
+    if not _via_teams(request):
+        return _wid_from_cookie(request)
+    try:
+        return uuid.UUID(request.headers.get("X-Tret-Workspace", ""))
+    except ValueError:
+        return None
+
+
 @router.get("/me", response_model=UserOut)
 async def me(request: Request, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
-    return await _user_out(user, db, preferred_wid=_wid_from_cookie(request))
+    return await _user_out(user, db, preferred_wid=_wid_from_request(request))
 
 
 class SwitchWorkspaceBody(BaseModel):
@@ -597,6 +657,7 @@ class SwitchWorkspaceBody(BaseModel):
 @router.post("/workspace", response_model=UserOut)
 async def switch_workspace(
     body: SwitchWorkspaceBody,
+    request: Request,
     response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
@@ -614,7 +675,7 @@ async def switch_workspace(
     target = await db.get(Workspace, body.workspace_id) if member is not None else None
     if member is None or target is None or target.archived_at is not None:
         raise HTTPException(404, "Not a member of that workspace")
-    _issue_session(response, user, wid=body.workspace_id)
+    _issue_session(response, user, wid=body.workspace_id, request=request)
     return await _user_out(user, db, preferred_wid=body.workspace_id)
 
 
@@ -701,6 +762,7 @@ class PasswordChangeBody(BaseModel):
 @router.post("/password")
 async def change_password(
     body: PasswordChangeBody,
+    request: Request,
     response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
@@ -743,7 +805,7 @@ async def change_password(
     # Cookies minted against the old hash no longer resolve (see
     # credential_version), which is the revocation. Re-issue this one so the
     # person who just changed their password is not logged out by doing so.
-    _issue_session(response, user)
+    _issue_session(response, user, request=request)
     return {"ok": True, "sessions_invalidated": True}
 
 

@@ -69,7 +69,7 @@ for that account**, immediately:
 
 | Endpoint | Who | Effect |
 | --- | --- | --- |
-| `POST /api/auth/password` | the account holder, current password required | password changed; every other session for the account ends, the caller's own cookie is re-issued |
+| `POST /api/auth/password` | the account holder, current password required | password changed; every other session for the account ends, the caller's own cookie is re-issued, except that a request authenticated by a Teams tab session is never given a cookie: changing the password from inside the tab ends that Teams session and the person connects again |
 | `POST /api/auth/users/{id}/password` | admin | rotation after an incident, or restoring a deactivated account; ends every session that account holds |
 | `POST /api/auth/users/{id}/deactivate` | admin | clears the credential entirely — no login, no valid session. The row is kept (approvals and runs point at it); reversible by setting a password. Refused for your own account, and for the last active admin |
 
@@ -82,6 +82,12 @@ Two consequences worth planning for:
 - Password change and deactivation are the revocation primitives. Rotating
   `TRET_SECRET_KEY` also invalidates every session, but it is the blunt
   instrument: it makes DB-stored provider keys undecryptable too (§1).
+
+Framing is off by default: tret sends `X-Frame-Options: DENY` and
+`frame-ancestors 'none'`. Setting `TRET_FRAME_ANCESTORS` relaxes that, for the
+hosts you list only, and is needed only to show tret as a Microsoft Teams tab.
+The findings HTML export stays unframeable either way. See [teams.md](teams.md)
+for what that opens up and how those sessions are issued and revoked.
 
 ## 3. Login rate limiting
 

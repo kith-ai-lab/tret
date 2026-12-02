@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tret.api.auth import UserOut, _issue_session, _user_out, _wid_from_cookie, current_user
+from tret.api.auth import UserOut, _issue_session, _user_out, _wid_from_request, current_user
 from tret.api.workspace import ROLE_RANK, WorkspaceContext
 from tret.config import get_settings
 from tret.db.engine import get_db
@@ -156,6 +156,7 @@ class UpdateMemberRoleBody(BaseModel):
 @router.post("", response_model=UserOut)
 async def create_team_workspace(
     body: CreateWorkspaceBody,
+    request: Request,
     response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
@@ -199,7 +200,7 @@ async def create_team_workspace(
                 "creating a new one.",
             )
     workspace = await create_workspace(db, name, kind="team", owner=user, seed_demo_content=False)
-    _issue_session(response, user, wid=workspace.id)
+    _issue_session(response, user, wid=workspace.id, request=request)
     return await _user_out(user, db, preferred_wid=workspace.id)
 
 
@@ -259,12 +260,12 @@ async def archive_workspace(
         invite.status = "revoked"
     await db.commit()
 
-    current_wid = _wid_from_cookie(request)
+    current_wid = _wid_from_request(request)
     if current_wid is None or current_wid == workspace.id:
         # The caller's current workspace (or no explicit one) was the archived
         # team: land them on their default, the way login would.
         user_out = await _user_out(user, db)
-        _issue_session(response, user, wid=user_out.current_workspace_id)
+        _issue_session(response, user, wid=user_out.current_workspace_id, request=request)
         return user_out
     return await _user_out(user, db, preferred_wid=current_wid)
 
@@ -490,6 +491,7 @@ async def my_pending_invites(
 @invite_accept_router.post("/invites/{token}/accept", response_model=UserOut)
 async def accept_invite(
     token: str,
+    request: Request,
     response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
@@ -517,7 +519,7 @@ async def accept_invite(
             raise invalid
         if invited_to is None or invited_to.archived_at is not None:
             raise archived
-        _issue_session(response, user, wid=invite.workspace_id)
+        _issue_session(response, user, wid=invite.workspace_id, request=request)
         return await _user_out(user, db, preferred_wid=invite.workspace_id)
     if invite.status not in ("pending", "revoked", "expired"):
         raise invalid
@@ -546,7 +548,7 @@ async def accept_invite(
     invite.status = "accepted"
     await db.commit()
 
-    _issue_session(response, user, wid=invite.workspace_id)
+    _issue_session(response, user, wid=invite.workspace_id, request=request)
     return await _user_out(user, db, preferred_wid=invite.workspace_id)
 
 

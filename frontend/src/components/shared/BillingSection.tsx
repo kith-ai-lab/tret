@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 
 import { api, ApiError, type BillingStatus, type CheckoutKind, type LedgerEntry } from '../../api/client'
+import { BrowserOnlyNote } from '../../teams/BrowserOnlyNote'
+import { isTeamsMode } from '../../teams/session'
 import { formatDateTime } from './format'
 import { type Column, MonoTable } from './MonoTable'
 
@@ -56,7 +58,10 @@ function BillingPanel({ status }: { status: BillingStatus }) {
         Billing
       </div>
       <div className="panel stack" style={{ gap: 14 }}>
-        {status.enabled ? (
+        {isTeamsMode() ? (
+          // Checkout and the billing portal are full-page redirects to Stripe.
+          <BrowserOnlyNote what="Credits and billing" />
+        ) : status.enabled ? (
           <BillingActive
             status={status}
             isAdmin={isAdmin}

@@ -180,6 +180,32 @@ SECURITY_HEADERS: dict[str, str] = {
     "Content-Security-Policy": CONTENT_SECURITY_POLICY,
 }
 
+def build_security_headers(settings) -> dict[str, str]:
+    """The headers `SecurityHeadersMiddleware` adds, for this deployment.
+
+    With no `frame_ancestors` configured this is exactly `SECURITY_HEADERS`
+    (the nginx CSP in frontend/nginx.conf is pinned to the same default by
+    tests/test_security_headers.py). With some, the app may be embedded by
+    those hosts only (e.g. as a Microsoft Teams tab): `X-Frame-Options` has
+    no way to name an allowed parent besides the long-obsolete ALLOW-FROM, so
+    it is dropped (every browser that matters honours CSP `frame-ancestors`
+    over it) and the CSP's `frame-ancestors 'none'` becomes `'self'` plus the
+    listed sources, every other directive unchanged. The entries were
+    validated by `Settings._parse_frame_ancestors`; a source with no scheme
+    gets `https://` so a plain-HTTP parent can never be named by omission.
+    """
+    ancestors = settings.frame_ancestors or []
+    if not ancestors:
+        return dict(SECURITY_HEADERS)
+    sources = " ".join(a if a.startswith("https://") else f"https://{a}" for a in ancestors)
+    csp = CONTENT_SECURITY_POLICY.replace(
+        "frame-ancestors 'none'", f"frame-ancestors 'self' {sources}"
+    )
+    headers = {k: v for k, v in SECURITY_HEADERS.items() if k != "X-Frame-Options"}
+    headers["Content-Security-Policy"] = csp
+    return headers
+
+
 # Strict-Transport-Security is the fifth header, but only on a response that
 # actually travelled over TLS: a browser ignores HSTS received over plain HTTP
 # anyway, and a self-hosted tret on http://localhost or behind a docker-compose
@@ -216,8 +242,9 @@ class SecurityHeadersMiddleware:
     never widen that back out.
     """
 
-    def __init__(self, app):
+    def __init__(self, app, headers: dict[str, str] | None = None):
         self.app = app
+        self.headers = headers or SECURITY_HEADERS
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -229,7 +256,7 @@ class SecurityHeadersMiddleware:
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                for name, value in SECURITY_HEADERS.items():
+                for name, value in self.headers.items():
                     if name not in headers:
                         headers[name] = value
                 if over_tls and HSTS_HEADER[0] not in headers:
@@ -470,7 +497,7 @@ def create_app() -> FastAPI:
     enforce_production_safety(log=log)
 
     app = FastAPI(title="tret", version=__version__, lifespan=lifespan)
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, headers=build_security_headers(get_settings()))
     app.include_router(auth.router)
     # Teams, members and invites (api/workspaces.py) — always mounted, like
     # api/workspace.py's context resolution: tenancy primitives are core, not
@@ -484,6 +511,14 @@ def create_app() -> FastAPI:
         from tret.api import oidc as oidc_api
 
         app.include_router(oidc_api.router)
+    # Microsoft Teams tab sign-in (tret/api/teams_auth.py) — mounted only when
+    # a Teams app registration is configured, same precedent as OIDC above.
+    from tret.api.teams_auth import teams_enabled
+
+    if teams_enabled(get_settings()):
+        from tret.api import teams_auth as teams_auth_api
+
+        app.include_router(teams_auth_api.router)
     app.include_router(analytics.router)
     app.include_router(chat.router)
     app.include_router(chat_files_api.router)

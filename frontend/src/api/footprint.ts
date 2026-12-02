@@ -1,6 +1,8 @@
 /** Read client for the Footprint page's one bundle endpoint (`GET /api/footprint`,
  *  backend/tret/api/footprint.py). Kept out of `client.ts` on purpose. */
 
+import { teamsFetch } from '../teams/session'
+
 export interface FootprintRun {
   id: string
   conversation_id: string | null
@@ -55,7 +57,7 @@ export interface FootprintBundle {
 
 export async function fetchFootprint(days?: number): Promise<FootprintBundle> {
   const qs = days ? `?days=${days}` : ''
-  const res = await fetch(`/api/footprint${qs}`, { credentials: 'include' })
+  const res = await teamsFetch(`/api/footprint${qs}`, { credentials: 'include' })
   if (!res.ok) throw new Error(`Could not load the footprint (${res.status} ${res.statusText})`)
   return (await res.json()) as FootprintBundle
 }

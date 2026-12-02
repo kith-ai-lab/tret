@@ -342,6 +342,18 @@ services:
       # (the default) means trusting every client your IdP tenant authorized
       # for the API audience above, not just the one you intend.
       TRET_OIDC_BEARER_CLIENT_IDS: ${TRET_OIDC_BEARER_CLIENT_IDS:-}
+      # Microsoft Teams tab sign-in (docs/teams.md). An empty client id (the
+      # default) is the switch: the /api/auth/teams routes do not exist.
+      TRET_TEAMS_CLIENT_ID: ${TRET_TEAMS_CLIENT_ID:-}
+      TRET_TEAMS_APP_ID_URI: ${TRET_TEAMS_APP_ID_URI:-}
+      TRET_TEAMS_SCOPE: ${TRET_TEAMS_SCOPE:-access_as_user}
+      TRET_TEAMS_ALLOWED_TENANTS: ${TRET_TEAMS_ALLOWED_TENANTS:-}
+      TRET_TEAMS_EXTRA_CLIENT_IDS: ${TRET_TEAMS_EXTRA_CLIENT_IDS:-}
+      # Hosts allowed to frame the app. This reaches the backend's own
+      # responses only: the frontend container sends fixed headers from
+      # frontend/nginx.conf, so a Teams tab on this layout also needs that
+      # file edited by hand (docs/teams.md).
+      TRET_FRAME_ANCESTORS: ${TRET_FRAME_ANCESTORS:-}
       # This deployment's own public base URL — used only to build an invite
       # link that gets emailed out, never to reach anything.
       TRET_APP_URL: ${TRET_APP_URL:-http://localhost:8000}

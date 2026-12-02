@@ -18,6 +18,10 @@ import './components/chat/document-pane.css'
 // so it is inert in the open-source build.
 import './theme/brand-kith-climate.css'
 import { BRAND } from './brand'
+import { initTeams, teamsInitError } from './teams/bootstrap'
+import { TeamsConfig } from './teams/TeamsConfig'
+import { TeamsLinkPrompt } from './teams/TeamsLinkPrompt'
+import { TeamsErrorScreen } from './teams/TeamsScreens'
 
 if (BRAND === 'kith-climate') {
   document.querySelector('link[rel="icon"]')?.setAttribute('href', '/brands/kith-climate/favicon.svg')
@@ -33,16 +37,39 @@ const queryClient = new QueryClient({
   },
 })
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
-          <ConfirmProvider>
-            <App />
-          </ConfirmProvider>
-        </BrowserRouter>
-      </QueryClientProvider>
-    </ErrorBoundary>
-  </StrictMode>,
-)
+const root = createRoot(document.getElementById('root')!)
+
+function renderApp() {
+  root.render(
+    <StrictMode>
+      <ErrorBoundary>
+        <QueryClientProvider client={queryClient}>
+          <BrowserRouter>
+            <ConfirmProvider>
+              <App />
+            </ConfirmProvider>
+          </BrowserRouter>
+        </QueryClientProvider>
+      </ErrorBoundary>
+    </StrictMode>,
+  )
+}
+
+// Pages that never run the Teams sign-in: the channel-tab config page makes no
+// API calls, and the link popup is a normal first-party window.
+const TEAMS_STANDALONE = ['/teams/config', '/teams/link']
+
+async function start() {
+  if (window.location.pathname === '/teams/config') {
+    root.render(<TeamsConfig />)
+    return
+  }
+  // Resolves at once to 'not-teams' unless the page is framed, so a normal
+  // start is not delayed.
+  const teams = TEAMS_STANDALONE.includes(window.location.pathname) ? 'not-teams' : await initTeams()
+  if (teams === 'needs-link') root.render(<TeamsLinkPrompt onLinked={renderApp} />)
+  else if (teams === 'error') root.render(<TeamsErrorScreen message={teamsInitError()} />)
+  else renderApp()
+}
+
+void start()

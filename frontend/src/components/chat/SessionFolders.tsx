@@ -11,6 +11,8 @@ import {
   type SessionFolderRef,
 } from '../../api/client'
 import { rememberReturnPath } from '../connections/connectReturn'
+import { BrowserOnlyNote } from '../../teams/BrowserOnlyNote'
+import { isTeamsMode } from '../../teams/session'
 import { Modal } from '../shared/Modal'
 import './session-folders.css'
 
@@ -184,22 +186,28 @@ export function ComposerPlusMenu({
             Upload files
             <span className="desc">25 MB max each</span>
           </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="chat-plus-item"
-            disabled={connected ? folderDisabled : connectMutation.isPending}
-            onClick={() => {
-              close(false)
-              if (connected) onAddFolder()
-              else connectMutation.mutate()
-            }}
-          >
-            {connected ? 'Add OneDrive folder' : connectMutation.isPending ? 'Redirecting…' : 'Connect OneDrive…'}
-            <span className="desc">
-              {connected ? 'Let the session read a folder' : 'Sign in to Microsoft 365 to add folders'}
-            </span>
-          </button>
+          {!connected && isTeamsMode() ? (
+            <div className="chat-plus-item">
+              <BrowserOnlyNote what="Connecting OneDrive needs a browser sign-in" />
+            </div>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              className="chat-plus-item"
+              disabled={connected ? folderDisabled : connectMutation.isPending}
+              onClick={() => {
+                close(false)
+                if (connected) onAddFolder()
+                else connectMutation.mutate()
+              }}
+            >
+              {connected ? 'Add OneDrive folder' : connectMutation.isPending ? 'Redirecting…' : 'Connect OneDrive…'}
+              <span className="desc">
+                {connected ? 'Let the session read a folder' : 'Sign in to Microsoft 365 to add folders'}
+              </span>
+            </button>
+          )}
         </div>
       )}
     </div>

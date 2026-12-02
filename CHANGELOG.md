@@ -62,6 +62,19 @@ for what to check on an existing install.
 
 ### Added
 
+- **tret as a Microsoft Teams tab, with Teams single sign-on. Off by default.** The tab is the normal
+  web app in a frame. It trades a Microsoft Entra token for a 1-hour session token kept in memory,
+  so no cookie is needed. tret creates no accounts from Teams: the first time, **Connect tret
+  account** opens a popup where the person signs in to tret, then signs in with Microsoft, and tret
+  binds that Microsoft tenant id and object id to the existing account. It can be disconnected in
+  Settings. Six new settings, `TRET_TEAMS_CLIENT_ID` (empty keeps the feature and its
+  `/api/auth/teams/*` routes off), `TRET_TEAMS_APP_ID_URI`, `TRET_TEAMS_SCOPE`,
+  `TRET_TEAMS_ALLOWED_TENANTS`, `TRET_TEAMS_EXTRA_CLIENT_IDS` and `TRET_FRAME_ANCESTORS`.
+  `integrations/teams/` holds the app manifest template, icons and a standard-library
+  `build_package.py` that writes the upload zip, and [docs/teams.md](docs/teams.md) covers the
+  setup. With `TRET_FRAME_ANCESTORS` unset, the default security headers (`X-Frame-Options: DENY`,
+  `frame-ancestors 'none'`) are unchanged, and the findings HTML export now always sends
+  `frame-ancestors 'none'`.
 - **Cohort: web search in chat.** The cohort chat assistant gets `web_search` and `fetch_url`
   (cohort workspaces only, added once per workspace so an admin can remove them). The deployment
   egress switch and the `web_research` guardrail still decide whether they run. The standard

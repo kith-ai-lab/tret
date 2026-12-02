@@ -1,0 +1,48 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.19/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.19",
+  "version": "{{VERSION}}",
+  "id": "{{APP_ID}}",
+  "developer": {
+    "name": "{{DEVELOPER_NAME}}",
+    "websiteUrl": "{{WEBSITE_URL}}",
+    "privacyUrl": "{{PRIVACY_URL}}",
+    "termsOfUseUrl": "{{TERMS_URL}}"
+  },
+  "name": {
+    "short": "{{APP_NAME}}",
+    "full": "{{APP_NAME}} agent workbench"
+  },
+  "description": {
+    "short": "Run tret agents and review their work inside Teams.",
+    "full": "tret is an agent workbench. This app opens your tret workspace as a tab in Microsoft Teams, signed in with your Microsoft account once you have connected it to your tret account."
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "accentColor": "#211F1A",
+  "staticTabs": [
+    {
+      "entityId": "tret-home",
+      "name": "{{APP_NAME}}",
+      "contentUrl": "https://{{HOST}}/?inTeams=1",
+      "websiteUrl": "https://{{HOST}}/",
+      "scopes": ["personal"]
+    }
+  ],
+  "configurableTabs": [
+    {
+      "configurationUrl": "https://{{HOST}}/teams/config",
+      "canUpdateConfiguration": true,
+      "scopes": ["team", "groupChat"]
+    }
+  ],
+  "permissions": ["identity"],
+  "validDomains": ["{{HOST}}"],
+  "webApplicationInfo": {
+    "id": "{{CLIENT_ID}}",
+    "resource": "{{APP_ID_URI}}"
+  },
+  "showLoadingIndicator": false
+}
