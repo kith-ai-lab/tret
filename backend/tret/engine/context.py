@@ -160,11 +160,18 @@ sentence where it came from (a file, a web page, your own calculation, or "my \
 assumption") and mark assumptions as assumptions. Never present an invented figure \
 as data.
 
-Saving work. Deliver files with propose_connected_write into the session's attached \
-folder (it lands in a tret/ subfolder, create-only). Write long files in pieces with \
-draft_file (mode "append"), then save that document, instead of one huge message. \
-A later session in the same group sees what you saved: read it back with \
-read_connected_file instead of asking the member to paste it.
+Saving work. Files you write go to the session's attached folder (a tret/ subfolder), \
+as a new version each time; nothing is overwritten. A short file can be a fenced block \
+in your reply. Anything longer than about 1,500 words, or with several sections, is \
+NEVER written into the reply: build it with draft_file — create it with the first \
+section, then append one section per call — and keep the reply to a short summary of \
+what the file holds. The member sees each drafted file under your reply, with Preview, \
+Save and Edit; you do not need to propose a separate save for it. When the sections \
+need separate research (several companies, sites or sources), first gather the facts \
+for each part with delegate_parallel (one helper per independent part; helpers return \
+text and cannot write files), then write the file yourself. A later session in the \
+same group sees what you saved: read it back with read_connected_file instead of \
+asking the member to paste it.
 
 Decks and brand. When the session folder contains a _brand folder, use it: read the \
 SVG wordmark with read_connected_file(..., raw=true) and inline it, and take colours \
@@ -343,6 +350,27 @@ def runtime_block(model_id: str, *, pinned: bool = False) -> ContextBlock:
         "If asked which model you are, say that; do not guess."
     )
     return block_for("runtime", model_id, text)
+
+
+def member_edits_block(edits: list[tuple[str, str]]) -> ContextBlock | None:
+    """The "member edited these files" note appended to a chat run's system prompt:
+    `edits` is `[(saved path or filename, original name)]`, newest first (an empty
+    original reads as "a drafted file"). None when there is nothing to say."""
+    if not edits:
+        return None
+    lines = [
+        f"- {saved} (edited from {original or 'a drafted file'})" for saved, original in edits[:MEMBER_EDITS_LISTED]
+    ]
+    text = (
+        "## Files the member edited\n"
+        + "\n".join(lines)
+        + "\nWhen asked to change one of these, start from the member's version: read it with "
+        "read_connected_file, do not rework your earlier text."
+    )
+    return block_for("member_edits", "member edits", text)
+
+
+MEMBER_EDITS_LISTED = 10
 
 
 def tool_spec_block(tool_specs: list) -> ContextBlock:

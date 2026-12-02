@@ -19,6 +19,7 @@ import {
 import { useRunStream } from '../api/useRunStream'
 import { BatchCards } from '../components/chat/BatchCard'
 import { ChecksBar, SavedFileChips } from '../components/chat/ChecksBar'
+import { DraftedFiles } from '../components/chat/DraftedFiles'
 import { type DisplayTurn, joinedContent, saveableBlocks, threadItems } from '../components/chat/deliverables'
 import { FolderChooserProvider, SaveAll } from '../components/chat/SaveToFolder'
 import { createSendLock, runExclusive, shouldFlushQueue } from '../components/chat/sendLock'
@@ -1178,6 +1179,9 @@ function AssistantTurn({
         )}
         {conversationId && saveable.length >= 2 && (
           <SaveAll conversationId={conversationId} messageIndex={turn.index} blocks={saveable} />
+        )}
+        {conversationId && (
+          <DraftedFiles parts={parts} conversationId={conversationId} messageIndex={turn.index} />
         )}
         {/* Accounting stays honest: every part keeps its own cost/footprint line. */}
         {parts.map((message, p) => {

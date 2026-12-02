@@ -1739,6 +1739,21 @@ export interface ChatMessage {
   analysis_runs?: ChatAnalysisRun[]
   /** Learning round (R24): files this reply saved to a connected folder. */
   saved_files?: ChatSavedFile[]
+  /** Files Tret drafted in this reply's run (the exact message whose run wrote them). */
+  drafted_files?: ChatDraftedFile[]
+}
+
+/** A file the agent drafted into the workspace (not yet in the member's folder). */
+export interface ChatDraftedFile {
+  document_id: string
+  filename: string
+  byte_size: number
+  content_type: string | null
+  /** 1 for the first draft of a name; a re-create makes the next version. */
+  draft_version: number
+  /** True when a later draft of the same filename replaced this one. */
+  superseded: boolean
+  updated_at: string
 }
 
 export interface GroundingDetail {
@@ -1783,6 +1798,10 @@ export interface ChatSavedFile {
   /** The reply's first message and the block's index among all its fences. */
   message?: number | null
   fence?: number | null
+  /** Set when the save came from a drafted file. */
+  document_id?: string | null
+  /** A member's edit saved as the next version. */
+  edited?: boolean
 }
 
 /** A OneDrive/SharePoint folder attached to a conversation (Tret Learning
@@ -3830,6 +3849,8 @@ interface RequestOptions {
   form?: FormData
   /** Internal: this call is already the one retry after a workspace reset. */
   retried?: boolean
+  /** Read the success body as text instead of JSON. */
+  text?: boolean
 }
 
 let workspaceReset: Promise<unknown> | null = null
@@ -3890,6 +3911,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     }
     throw new ApiError(res.status, message, detail, body)
   }
+  if (options.text) return (await res.text()) as T
   return (await res.json()) as T
 }
 
@@ -5233,6 +5255,9 @@ export const api = {
   },
   listDocuments: () => request<TretDocument[]>('/documents'),
   getDocument: (id: string) => request<TretDocumentDetail>(`/documents/${id}`),
+  /** The bytes of a file Tret drafted, read as text. */
+  draftContent: (id: string) =>
+    request<string>(`/documents/${encodeURIComponent(id)}/content`, { text: true }),
   listDatasets: () => request<Dataset[]>('/datasets'),
   getDatasetRows: (id: string, limit = 10) =>
     request<DatasetRow[]>(`/datasets/${id}/rows?limit=${limit}`),
@@ -6268,6 +6293,10 @@ export const chatFilesApi = {
       message: number
       block?: number | null
       fence?: number
+      /** Save a drafted file (send no fence/block). */
+      document_id?: string
+      /** A member's edit, saved as the next version; send with a fence or document_id. */
+      content?: string
       target_slug?: string
     },
   ) =>

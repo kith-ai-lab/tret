@@ -14,6 +14,7 @@ import { type ReactNode, useState } from 'react'
 import { BrowserOnlyNote } from '../../teams/BrowserOnlyNote'
 import { isTeamsMode } from '../../teams/session'
 import { htmlTitleSlug, isFullHtmlDocument } from './deliverables'
+import { EditButton, EditSavedNote, FileEditor, useFileEdit } from './FileEditing'
 import { SaveToFolder } from './SaveToFolder'
 import './chat-thread.css'
 
@@ -88,6 +89,8 @@ export function HtmlPreview({
   // Opens on the rendered page; the source is one click away under "Code".
   const [view, setView] = useState<'preview' | 'code'>('preview')
   const filename = suggestedName ?? deliverableFilename(html)
+  const edit = useFileEdit()
+  const canEdit = !!conversationId && messageIndex !== undefined && fence !== undefined
 
   const openInTab = () => {
     if (serverUrl) {
@@ -139,11 +142,24 @@ export function HtmlPreview({
             block={block ?? null}
           />
         )}
+        {canEdit && <EditButton onClick={edit.start} disabled={edit.editing} />}
+        <EditSavedNote saved={edit.saved} />
       </div>
       <div className="html-preview-status" role="note">
         Preview of model-generated content. Don&apos;t enter passwords or personal details into it.
       </div>
-      {view === 'preview' &&
+      {edit.editing && canEdit && (
+        <FileEditor
+          filename={filename}
+          initialText={html}
+          conversationId={conversationId}
+          messageIndex={messageIndex}
+          fence={fence}
+          onClose={edit.close}
+          onSaved={edit.onSaved}
+        />
+      )}
+      {!edit.editing && view === 'preview' &&
         (serverUrl ? (
           <iframe
             className="html-preview-frame"
@@ -170,7 +186,7 @@ export function HtmlPreview({
             )}
           </>
         ))}
-      {view === 'code' && children}
+      {!edit.editing && view === 'code' && children}
     </div>
   )
 }

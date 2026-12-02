@@ -2506,6 +2506,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/documents/{document_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Document Content
+         * @description The stored bytes of a model-drafted file (`source_kind="generated"`), as a
+         *     download. Never a raw-bytes route for uploads, and never HTML served as HTML.
+         */
+        get: operations["get_document_content_api_documents__document_id__content_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/eval/anchor-sets": {
         parameters: {
             query?: never;
@@ -5603,6 +5624,10 @@ export interface components {
         SaveFileBody: {
             /** Block */
             block?: number | null;
+            /** Content */
+            content?: string | null;
+            /** Document Id */
+            document_id?: string | null;
             /** Fence */
             fence?: number | null;
             /** Filename */
@@ -10056,6 +10081,37 @@ export interface operations {
         };
     };
     get_document_api_documents__document_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                document_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_document_content_api_documents__document_id__content_get: {
         parameters: {
             query?: never;
             header?: never;

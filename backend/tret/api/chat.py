@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from tret.api.auth import current_user
-from tret.api.chat_files import autosave_reply
+from tret.api.chat_files import autosave_reply, drafted_files_of_runs
 from tret.api.connections import USE_ACTION, require_connections_gate
 from tret.api.workspace import WorkspaceContext, current_project, current_workspace, project_in_workspace
 from tret.config import get_settings
@@ -738,6 +738,23 @@ async def _enrich_messages(db: AsyncSession, conv: Conversation) -> list[dict]:
             top = root_of.get(str(f.run_id), str(f.run_id))
             saved.setdefault(top, []).append(_saved_file(f))
 
+    # Files the model drafted (draft_file) in this conversation, under the reply
+    # whose run last wrote them: the exact message's run, no roll-up.
+    drafted: dict[str, list[dict]] = {}
+    for d in await drafted_files_of_runs(db, conv, run_ids):
+        meta = d.meta or {}
+        drafted.setdefault(str(meta.get("run_id")), []).append(
+            {
+                "document_id": str(d.id),
+                "filename": d.filename,
+                "byte_size": d.byte_size,
+                "content_type": d.content_type,
+                "draft_version": int(meta.get("draft_version") or 1),
+                "superseded": bool(meta.get("superseded_by")),
+                "updated_at": meta.get("updated_at") or (d.created_at.isoformat() if d.created_at else None),
+            }
+        )
+
     for m in messages:
         rid = m.get("run_id")
         if m.get("role") != "assistant" or not rid:
@@ -752,6 +769,7 @@ async def _enrich_messages(db: AsyncSession, conv: Conversation) -> list[dict]:
         m["truncated"] = m.get("stop_reason") == "max_tokens"
         m["analysis_runs"] = analysis.get(rid, [])
         m["saved_files"] = saved.get(rid, [])
+        m["drafted_files"] = drafted.get(rid, [])
     return messages
 
 
@@ -791,6 +809,9 @@ def _saved_file(f: Finding) -> dict:
         "auto": bool(payload.get("auto")),
         "message": payload.get("message"),
         "fence": payload.get("fence"),
+        # A drafted file (draft_file) this save came from, and a member's own edit.
+        "document_id": payload.get("document_id"),
+        "edited": bool(payload.get("edited_by_member")),
     }
 
 

@@ -492,7 +492,7 @@ def test_cohort_prompt_block_only_in_cohort():
     std = _system()
     assert "Learning edition" not in std and "run_analysis" not in std
     cohort = _system(cohort=True)
-    for needle in ("official source", "illustrative", "propose_connected_write", "draft_file", "_brand", "raw=true"):
+    for needle in ("official source", "illustrative", "delegate_parallel", "draft_file", "_brand", "raw=true"):
         assert needle in cohort, needle
     assert "run_analysis" not in cohort
     both = _system(cohort=True, unvetted_analysis=True)

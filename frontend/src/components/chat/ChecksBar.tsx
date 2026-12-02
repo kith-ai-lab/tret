@@ -425,6 +425,7 @@ export function SavedFileChips({ files }: { files: ChatSavedFile[] | undefined }
                   f.filename
                 )}{' '}
                 to tret/
+                {f.edited && ' (your edit)'}
                 {f.audit_filename && (
                   <>
                     {' · '}

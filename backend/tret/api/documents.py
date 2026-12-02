@@ -14,8 +14,9 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -46,7 +47,7 @@ from tret.services.connections import (
 )
 from tret.services.blobs import delete_blob_unless_referenced
 from tret.services.documents import MAX_DOCUMENT_BYTES, ingest_document
-from tret.storage import BlobStore, document_key, get_store
+from tret.storage import BlobStore, document_bytes, document_key, get_store
 
 log = logging.getLogger("tret.documents")
 
@@ -693,6 +694,48 @@ async def get_document(
     if d is None or await project_in_workspace(db, d.project_id, ctx.id) is None:
         raise HTTPException(404, "Document not found")
     return {**_doc_out(d), "extracted_text": (d.extracted_text or "")[:100_000]}
+
+
+# Names that a browser would render as a page or a script if served as such; a
+# drafted file is model-written text, so these always go out as plain text.
+_ACTIVE_CONTENT_EXTENSIONS = {"html", "htm", "svg", "xml", "xhtml"}
+
+
+@router.get("/documents/{document_id}/content")
+async def get_document_content(
+    document_id: uuid.UUID,
+    user: User = Depends(current_user),
+    ctx: WorkspaceContext = Depends(current_workspace),
+    db: AsyncSession = Depends(get_db),
+):
+    """The stored bytes of a model-drafted file (`source_kind="generated"`), as a
+    download. Never a raw-bytes route for uploads, and never HTML served as HTML."""
+    d = await db.get(Document, document_id)
+    if (
+        d is None
+        or d.source_kind != "generated"
+        or await project_in_workspace(db, d.project_id, ctx.id) is None
+    ):
+        raise HTTPException(404, "Document not found")
+    try:
+        data = await document_bytes(d, get_settings())
+    except FileNotFoundError:
+        raise HTTPException(404, "Document not found") from None
+    ext = d.filename.rpartition(".")[2].lower() if "." in d.filename else ""
+    media_type = (
+        "text/plain; charset=utf-8"
+        if ext in _ACTIVE_CONTENT_EXTENSIONS or any(t in (d.content_type or "") for t in ("html", "xml", "svg"))
+        else (d.content_type or DEFAULT_CONTENT_TYPE)
+    )
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(d.filename, safe='')}",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
 
 
 @router.get("/datasets")

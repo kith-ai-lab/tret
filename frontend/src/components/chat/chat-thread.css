@@ -516,3 +516,49 @@
   padding: 0;
   border: none;
 }
+
+/* Files Tret drafted: collapsed cards under a reply, and the in-place editor. */
+.drafted-files {
+  margin-top: 10px;
+}
+
+.drafted-files-title {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.draft-meta {
+  color: var(--text-muted);
+}
+
+.drafted-earlier {
+  margin: 4px 0 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.drafted-earlier .draft-card {
+  margin-top: 4px;
+}
+
+.file-editor-text {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 240px;
+  padding: 10px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  color: inherit;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.file-editor-actions {
+  border-bottom: none;
+}

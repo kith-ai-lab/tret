@@ -397,10 +397,22 @@ async def test_r01_draft_file_create_append_then_save(env, conn, graph):
     assert f.payload["upload"]["status"] == "uploaded"
     assert f.payload["upload"]["sha256"] == doc.sha256
     assert graph[0]["data"] == b"<html><body><p>two</p></body></html>"
-    # "create" replaces rather than duplicating
-    await tools_module.draft_file(ctx, "deck.html", "fresh", "create")
+    # a second "create" starts a new version; the saved one is never rewritten
+    out = await tools_module.draft_file(ctx, "deck.html", "fresh", "create")
+    assert "draft 2" in out and str(doc.id) in out
     rows = (await env.db.execute(select(Document).where(Document.source_kind == "generated"))).scalars().all()
-    assert len(rows) == 1 and rows[0].byte_size == 5
+    assert len(rows) == 2
+    newest = next(r for r in rows if r.id != doc.id)
+    await env.db.refresh(doc)
+    assert doc.byte_size == len(b"<html><body><p>two</p></body></html>") and doc.sha256 == f.payload["content_sha256"]
+    assert doc.meta["superseded_by"] == str(newest.id) and doc.meta["draft_version"] == 1
+    assert newest.byte_size == 5 and newest.meta["draft_version"] == 2 and not newest.meta.get("superseded_by")
+    # append goes to the newest, not the superseded one
+    await tools_module.draft_file(ctx, "deck.html", "!!", "append")
+    await env.db.refresh(newest)
+    await env.db.refresh(doc)
+    assert newest.byte_size == 7 and doc.byte_size == len(b"<html><body><p>two</p></body></html>")
+    assert len((await env.db.execute(select(Document).where(Document.source_kind == "generated"))).scalars().all()) == 2
 
 
 async def test_r01_draft_file_rejects_bad_names_and_mode(env):
@@ -465,11 +477,11 @@ async def _msg_env(env, content: str, run_id=None):
     await env.db.flush()
 
 
-def test_h1_body_has_no_client_content_or_run_id():
+def test_h1_body_has_no_client_run_id():
     import pydantic
 
-    with pytest.raises(pydantic.ValidationError):
-        chat_files.SaveFileBody(filename="a.html", message=1, content="forged")
+    # `content` exists only for a member edit (it needs a `fence` or `document_id`, checked
+    # by the route); a run id is never the client's to name.
     with pytest.raises(pydantic.ValidationError):
         chat_files.SaveFileBody(filename="a.html", message=1, run_id=str(uuid.uuid4()))
 
