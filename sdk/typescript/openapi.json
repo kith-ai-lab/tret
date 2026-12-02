@@ -276,6 +276,11 @@
             ],
             "title": "Oidc Login Url"
           },
+          "teams_bot_enabled": {
+            "default": false,
+            "title": "Teams Bot Enabled",
+            "type": "boolean"
+          },
           "teams_enabled": {
             "default": false,
             "title": "Teams Enabled",

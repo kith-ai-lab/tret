@@ -62,6 +62,17 @@ for what to check on an existing install.
 
 ### Added
 
+- **Teams notifications and approval cards. Off by default.** With an Azure Bot registered, tret
+  sends approval requests, batch results and (optionally) chat run results as Adaptive Cards in a
+  one-to-one Teams chat, and approvers can approve or reject from the card; their role is checked at
+  click time and the decision is recorded as made from Teams. Cards carry titles, names, counts and
+  links only. Five new settings, `TRET_TEAMS_BOT_SECRET` (empty keeps the bot and its
+  `/api/teams/messages` route off), `TRET_TEAMS_BOT_APP_ID`, `TRET_TEAMS_BOT_TENANT_ID`,
+  `TRET_TEAMS_BOT_SERVICE_HOSTS` and `TRET_TEAMS_MANIFEST_ID`; per-person switches in Settings; one
+  migration (`teams_conversations`, `teams_cards`, `external_identities.notify_prefs`,
+  `approvals.channel`). Core announces events through a new `services/notifications.py` seam that
+  extensions can use with `add_notification_sink`. `build_package.py` gains `--bot-id` and
+  `--manifest-id`. See [docs/teams.md](docs/teams.md).
 - **tret as a Microsoft Teams tab, with Teams single sign-on. Off by default.** The tab is the normal
   web app in a frame. It trades a Microsoft Entra token for a 1-hour session token kept in memory,
   so no cookie is needed. tret creates no accounts from Teams: the first time, **Connect tret

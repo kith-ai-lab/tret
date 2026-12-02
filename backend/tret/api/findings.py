@@ -37,6 +37,7 @@ from tret.config import get_settings
 from tret.db.engine import get_db, get_session_factory
 from tret.db.models import Approval, DataRequest, Document, Finding, User
 from tret.services import connections as connections_service
+from tret.services import notifications
 from tret.services import packaging as packaging_service
 from tret.services.documents import ingest_document
 from tret.services.edition import default_export_theme
@@ -120,6 +121,7 @@ def _finding_out(f: Finding, approvals: list[Approval] | None = None) -> dict:
                 "approver_id": str(a.approver_id),
                 "note": a.note,
                 "purpose": a.purpose,
+                "channel": a.channel,
                 "created_at": a.created_at.isoformat() if a.created_at else None,
             }
             for a in approvals
@@ -323,6 +325,7 @@ async def _decide(
     workspace_id: uuid.UUID,
     purpose: str | None = None,
     auto: bool = False,
+    channel: str | None = None,
 ) -> dict:
     """Decide one finding: the body of `decide_finding`, shared with
     `decide_findings_batch`. Raises `HTTPException` (404/409/422) for a finding
@@ -333,7 +336,10 @@ async def _decide(
     `auto=True` is the auto-approve policy's own path (`services/auto_approve.py`,
     called from inside a running tool): the approval is stored with purpose "auto"
     and the outcome re-score is skipped, because the run is still going (the
-    engine scores it when it ends) and an automatic approval is not a review."""
+    engine scores it when it ends) and an automatic approval is not a review.
+
+    `channel` records where the decision was made on the approval row: None = the
+    app or an API client, "teams" = an approval card in Microsoft Teams."""
     if auto:
         purpose = AUTO_PURPOSE
     elif purpose is None:
@@ -365,6 +371,7 @@ async def _decide(
         purpose=purpose,
         approver_id=approver_id,  # session-stamped
         note=note,
+        channel=channel,
     )
     db.add(approval)
     f.status = new_status = "approved" if action == "approve" else "rejected"
@@ -409,6 +416,9 @@ async def _decide(
     # rebuildable (`tret outcomes backfill`). It never raises.
     if not auto:
         await record_outcome_for_finding(db, fid)
+    # Tell anyone who listens (a Teams card that is still showing buttons). After
+    # the commit, for every caller: the app route, the batch route, auto and cards.
+    notifications.emit("finding.decided", workspace_id=workspace_id, finding_id=fid)
     return {"ok": True, "status": new_status, "approver": approver_name, "purpose": purpose}
 
 

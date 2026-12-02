@@ -13,6 +13,11 @@ python integrations/teams/build_package.py \
   --privacy-url https://example.com/privacy --terms-url https://example.com/terms
 ```
 
+Add `--bot-id <bot application id>` to include the notification bot in the
+manifest (personal scope). Without it the package has no `bots` entry. The Teams
+app id defaults to a value derived from the host; set it with `--manifest-id
+<guid>` and put the same value in `TRET_TEAMS_MANIFEST_ID`.
+
 The result is `tret-teams.zip` in the current directory. Upload it to Teams as
 a custom app.
 

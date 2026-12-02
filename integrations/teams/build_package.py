@@ -68,7 +68,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--host", required=True, help="public hostname of your tret, e.g. app.example.com (no scheme or path)")
     p.add_argument("--client-id", required=True, help="Application (client) ID of the Microsoft Entra app registration (GUID)")
-    p.add_argument("--app-id", help="Teams app id (GUID). Default: a stable UUID derived from the host")
+    p.add_argument(
+        "--app-id", "--manifest-id", dest="app_id",
+        help="Teams app (manifest) id (GUID). Default: a stable UUID derived from the host. "
+        "Put the same value in TRET_TEAMS_MANIFEST_ID",
+    )
+    p.add_argument(
+        "--bot-id",
+        help="Application (client) ID of the Azure Bot (GUID). Adds a personal-scope bot to the "
+        "manifest (needed for Teams notifications and approval cards). Omit for a tab-only app",
+    )
     p.add_argument("--app-id-uri", help="Application ID URI. Default: api://<host>/botid-<client id>")
     p.add_argument("--name", default="tret", help="app name shown in Teams, at most 30 characters (default: tret)")
     p.add_argument("--version", default="1.0.0", help="package version, x.y.z (default: 1.0.0)")
@@ -122,6 +131,16 @@ def build(args: argparse.Namespace) -> Path:
         manifest = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValidationError(f"filled manifest is not valid JSON: {exc}") from exc
+
+    if args.bot_id:
+        manifest["bots"] = [
+            {
+                "botId": check_guid(args.bot_id, "--bot-id"),
+                "scopes": ["personal"],
+                "supportsFiles": False,
+                "isNotificationOnly": False,
+            }
+        ]
 
     limits = [
         ("name.short", manifest["name"]["short"], NAME_SHORT_MAX),

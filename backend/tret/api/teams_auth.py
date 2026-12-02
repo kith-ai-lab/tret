@@ -86,7 +86,7 @@ from authlib.jose import JsonWebKey, JsonWebToken
 from authlib.jose.errors import JoseError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from itsdangerous import BadSignature, URLSafeTimedSerializer
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,7 +95,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from tret.api.auth import credential_version, current_user
 from tret.config import Settings, get_settings
 from tret.db.engine import get_db
-from tret.db.models import ExternalIdentity, User
+from tret.db.models import ExternalIdentity, TeamsConversation, User
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +161,27 @@ def teams_enabled(settings: Settings) -> bool:
     """Whether Teams sign-in is on at all. A single, empty-by-default switch --
     see this module's docstring."""
     return bool(settings.teams_client_id.strip())
+
+
+def teams_bot_enabled(settings: Settings) -> bool:
+    """Whether the Teams bot (notifications and approval cards, `tret/teams/`)
+    is on: the bot secret, the tab's client id and the public app URL must ALL be
+    set. Any one empty and there is no `/api/teams/messages` route, no outbound
+    call to Teams and no notification sink."""
+    if not (settings.teams_bot_secret.strip() and settings.teams_client_id.strip()):
+        return False
+    # The cards link to this URL, so it must be https. A localhost URL (including
+    # the built-in default) is accepted only with the explicit development opt-in.
+    url = settings.app_url.strip()
+    if url.lower().startswith("https://"):
+        return True
+    host = urlsplit(url).hostname
+    return settings.teams_bot_allow_local and host in ("localhost", "127.0.0.1", "::1")
+
+
+def bot_app_id(settings: Settings) -> str:
+    """The bot's Entra application id: its own setting, else the tab's."""
+    return (settings.teams_bot_app_id.strip() or settings.teams_client_id.strip()).lower()
 
 
 @dataclass(frozen=True)
@@ -704,3 +725,76 @@ async def unlink_identity(
             user.id, identity.tenant_id, identity.subject,
         )
     return Response(status_code=204)
+
+
+# ── notification preferences (the Teams bot; tret/teams/) ─────────────────────
+class NotifyPrefsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approvals: bool | None = None
+    batch_finished: bool | None = None
+    run_finished: bool | None = None
+
+
+class NotifyPrefsValues(BaseModel):
+    approvals: bool
+    batch_finished: bool
+    run_finished: bool
+
+
+class NotifyPrefsOut(BaseModel):
+    bot_enabled: bool
+    installed: bool
+    prefs: NotifyPrefsValues
+
+
+async def _prefs_out(db: AsyncSession, identity: ExternalIdentity) -> NotifyPrefsOut:
+    from tret.teams.prefs import effective_prefs
+
+    conv = (
+        await db.execute(
+            select(TeamsConversation).where(
+                TeamsConversation.tenant_id == identity.tenant_id,
+                TeamsConversation.user_object_id == identity.subject,
+                TeamsConversation.conversation_type == "personal",
+            )
+        )
+    ).scalar_one_or_none()
+    return NotifyPrefsOut(
+        bot_enabled=teams_bot_enabled(get_settings()),
+        installed=bool(conv is not None and conv.installed),
+        prefs=NotifyPrefsValues(**effective_prefs(identity)),
+    )
+
+
+async def _linked_identity(db: AsyncSession, user: User) -> ExternalIdentity:
+    identity = await _user_identity(db, user)
+    if identity is None:
+        raise HTTPException(
+            404,
+            detail={
+                "code": "teams_not_linked",
+                "message": "This tret account is not linked to a Microsoft account.",
+            },
+        )
+    return identity
+
+
+@router.get("/notifications", response_model=NotifyPrefsOut)
+async def get_notifications(
+    user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> NotifyPrefsOut:
+    return await _prefs_out(db, await _linked_identity(db, user))
+
+
+@router.put("/notifications", response_model=NotifyPrefsOut)
+async def put_notifications(
+    body: NotifyPrefsIn, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> NotifyPrefsOut:
+    from tret.teams.prefs import effective_prefs
+
+    identity = await _linked_identity(db, user)
+    merged = {**effective_prefs(identity), **body.model_dump(exclude_none=True)}
+    identity.notify_prefs = merged
+    await db.commit()
+    return await _prefs_out(db, identity)

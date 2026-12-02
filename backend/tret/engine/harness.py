@@ -125,6 +125,7 @@ from tret.services.energy_collector import collected_meter
 from tret.services.energy_meter import NvidiaSmiMeter, NvmlEnergyMeter, meter_for_settings
 from tret.batches.rubrics import is_evaluator_run, is_judge_run
 from tret.services.lessons import approved_harness_lessons, approved_lessons, lessons_enabled
+from tret.services import notifications
 from tret.services.outcomes import record_outcome
 from tret.services.transcript import (
     ENGINE_NUDGE_KEY,
@@ -3432,6 +3433,13 @@ class HarnessEngine:
             for finding_id in ctx.findings_created:
                 await self.bus.publish(
                     run.id, RunEvent("finding_recorded", {"finding_id": str(finding_id)})
+                )
+                # Every tool call above has committed (a failed one's findings were
+                # dropped from the list), so the row is readable from another
+                # session. The sink re-reads it and skips anything no longer a
+                # draft (auto-approved, noted). No-op with no sink registered.
+                notifications.emit(
+                    "finding.waiting", workspace_id=ctx.workspace_id, finding_id=finding_id
                 )
             findings_total += len(ctx.findings_created)
             ctx.findings_created.clear()

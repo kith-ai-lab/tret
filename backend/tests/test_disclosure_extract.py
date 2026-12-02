@@ -330,7 +330,8 @@ def test_migration_chain_and_markers():
     from tret.db.migrate import REVISION_MARKERS, alembic_config
 
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == ["a4e7c1b9d352"]  # external identities (Teams tab sign-in)
+    assert script.get_heads() == ["b7d3f9a2c641"]  # Teams bot (conversations, cards, notification prefs)
+    assert script.get_revision("b7d3f9a2c641").down_revision == "a4e7c1b9d352"  # external identities (Teams tab sign-in)
     assert script.get_revision("a4e7c1b9d352").down_revision == "f6b2d8e4a917"  # merge of the audit fix and the evaluation chain
     assert set(script.get_revision("f6b2d8e4a917").down_revision) == {"c5e8a2d7b941", "e3a9c5d1b784"}
     assert script.get_revision("c5e8a2d7b941").down_revision == "b3f8c2a6d914"  # egress_calls query fingerprint

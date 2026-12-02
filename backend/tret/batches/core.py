@@ -71,7 +71,7 @@ from tret.net import policy as egress_policy
 from tret.packs.links import packs_for_harness, resolve_pack_for_task
 from tret.providers.base import provider_out_of_credit
 from tret.services import connections as connections_service
-from tret.services import lifecycle
+from tret.services import lifecycle, notifications
 from tret.storage import batch_record_key, get_store
 
 log = logging.getLogger("tret.collections")
@@ -693,9 +693,23 @@ async def _recompute(db: AsyncSession, c: Batch) -> str:
     await db.refresh(c, with_for_update=True)
     targets = await load_targets(db, [c.id])
     new = derive_collection_status(c.status, [t.status for t in targets])
+    previous = c.status
     if new != c.status:
         c.status = new
+    workspace_id, collection_id = c.workspace_id, c.id
     await db.commit()
+    # A real transition into a state a person has to look at, or on from one (a
+    # card that said "waiting for review" must stop saying so), announced once
+    # per transition, after the commit. `derive_collection_status` never
+    # returns `failed`; that status is only ever set by hand.
+    if (
+        new != previous
+        and previous in ("running", "review", "gate")
+        and new in ("review", "gate", "completed")
+    ):
+        notifications.emit(
+            "batch.settled", workspace_id=workspace_id, collection_id=collection_id, status=new
+        )
     await rollup_parent_cost(db, c)
     return new
 

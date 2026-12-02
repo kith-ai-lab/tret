@@ -255,10 +255,80 @@ person must then connect again. Until that happens, Settings can still show
 
 Framing is allowed only for the hosts you list in `TRET_FRAME_ANCESTORS`.
 
+## Notifications and approval cards (bot)
+
+Optional. tret can send approval requests and finished-work notices as cards in
+a one-to-one Teams chat. Approvers can approve or reject from the card. It is off
+until you set the bot secret.
+
+1. In Azure, create an **Azure Bot** resource. Make it single-tenant: Microsoft
+   retired multi-tenant bot creation in 2025. Use the Entra app from step 1 or a
+   new one as its identity.
+2. Set the bot's **messaging endpoint** to `https://<your host>/api/teams/messages`.
+3. In the bot's channels, enable **Microsoft Teams**.
+4. In the Entra app, create a **client secret**.
+5. Set these in tret (see `.env.example`):
+   - `TRET_TEAMS_BOT_SECRET`: the client secret. Empty keeps the bot off.
+   - `TRET_TEAMS_BOT_APP_ID`: the bot's application id. Empty uses `TRET_TEAMS_CLIENT_ID`.
+   - `TRET_TEAMS_BOT_TENANT_ID`: your tenant id. Empty uses the legacy `botframework.com` authority.
+   - `TRET_TEAMS_BOT_SERVICE_HOSTS`: hosts the bot may call. Empty is `smba.trafficmanager.net`.
+   - `TRET_TEAMS_MANIFEST_ID`: the Teams app id, so cards open the tab. Use the
+     same value you pass to `--manifest-id` when you build the package.
+   The bot also needs `TRET_TEAMS_CLIENT_ID` and `TRET_APP_URL`. `TRET_APP_URL` must
+   be an `https://` URL. The built-in default (`http://localhost:8000`) does not
+   turn the bot on. For local development only, set `TRET_TEAMS_BOT_ALLOW_LOCAL=true`
+   to accept a localhost URL.
+6. Rebuild the package with `--bot-id <bot application id>` and upload it again.
+   Without `--bot-id` the package has no bot.
+
+**What a card contains.** Titles, names, counts and links. Never a finding's text,
+document text or model output. Teams keeps cards in your tenant, so tret keeps
+them short.
+
+**Who gets a card.** A person gets a card only if they have installed the app
+themselves, have connected their Microsoft account in the tab, are active, and
+are a current member of the workspace. Approval requests go to approvers and
+above, not to the person whose run produced the finding. After three approval
+cards for one run, one "more findings are waiting" card is sent and no more.
+Batches send one card per person when they first need a look (waiting for
+review, or held at the gate). The same card is updated when the batch moves on,
+including when it completes, so it stops saying "waiting for review". Cards are
+only updated for people who are still members, still linked and still allowed.
+The cap counts the whole run, including work delegated to sub-runs.
+
+**Switches.** Each person has three switches in Settings: approval requests,
+batch finished, and chat run finished (off by default). A workspace can turn all
+Teams notifications off with `teams_notifications: false` in its settings
+document; there is no screen for this yet.
+
+**Decisions.** The Approve and Reject buttons run the same code as the app, and
+tret checks the person's role in the workspace at the moment of the click.
+Holding a card, or forwarding it, grants nothing. A decision made from a card is
+marked as made in Teams on the approval record, and the other approvers' cards
+are updated.
+
+Only plain records (verdicts and other recorded findings) can be decided from a
+card. These cannot, and their cards have only an "Open in tret" link:
+- `connected_write`: approving it uploads a file to a connected location.
+- `package_map`: approving it starts packaging a document.
+- `draft_section`: a drafted document section that should be read first.
+- Anything produced by a batch run: batches send one summary card, not one per finding.
+
+If someone replays the click on one of these, tret answers "Open tret to review
+this one." and decides nothing.
+
+**Limits.**
+- Only one-to-one chats are served. Channels and group chats are ignored.
+- The notifier runs inside the tret process, so use a single machine. A restart
+  can drop a notification that was being sent.
+- A card needs the person to have installed the app for themselves and linked
+  their account. Someone who removes the app stops receiving cards.
+
 ## What does not work yet
 
-- The tab is the only Teams surface. There is no bot, no notifications and no
-  message extension.
+- Besides the tab, the only Teams surface is the optional notification bot
+  (see "Notifications and approval cards (bot)"). There is no message extension,
+  and the bot does not answer questions yet.
 - Billing and credit purchase screens, and connecting file sources, show an
   "Open tret in your browser to use this" note inside the tab. Open tret in a
   browser for these.

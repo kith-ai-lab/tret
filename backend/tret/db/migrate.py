@@ -178,6 +178,11 @@ REVISION_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
     # both revise b3f8c2a6d914. It adds no schema, so it carries no markers.
     ("f6b2d8e4a917", ()),
     ("a4e7c1b9d352", (("external_identities", None),)),
+    (
+        "b7d3f9a2c641",
+        (("teams_conversations", None), ("teams_cards", None),
+         ("external_identities", "notify_prefs"), ("approvals", "channel")),
+    ),
 )
 
 # Every table any known revision creates. Used to tell "empty database" from

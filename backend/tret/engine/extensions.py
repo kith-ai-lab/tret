@@ -77,6 +77,17 @@ a report goes out that should have been suppressed. A hosting extension register
 `hasattr(ext, "add_telemetry_override")` so an older core without this seam
 does not break it — a hosted deployment never reports, unconditionally.
 
+A ninth seam, `add_notification_sink`, hands an extension the events core
+announces through `tret/services/notifications.py` (`finding.waiting`,
+`finding.decided`, `run.settled`, `batch.settled`) so it can deliver them
+somewhere (a chat tool, an email digest). A sink is `async (db, event,
+workspace_id, payload: dict) -> None`; it runs on a background task with its own
+fresh session, a raising sink is logged and never reaches the caller, and with
+no sink registered nothing is scheduled. Core's own Microsoft Teams notifier
+is registered the same way, when the Teams bot is configured. Unlike the other
+seams, sinks live in `notifications.py` itself, not on this instance, because
+the events are emitted from code that holds no registry.
+
 Before `load_extensions` has ever run, `get_extension_registry()` returns a
 default `ExtensionAPI` that allows everything and does nothing — every seam
 in it is empty and inert. That is no longer the deployed state of the pre-run
@@ -228,6 +239,13 @@ class ExtensionAPI:
 
     def add_telemetry_override(self, fn: TelemetryOverride) -> None:
         self._telemetry_overrides.append(fn)
+
+    def add_notification_sink(self, fn) -> None:
+        """Receive core's notification events: `async fn(db, event,
+        workspace_id, payload)` (see `tret/services/notifications.py`)."""
+        from tret.services import notifications
+
+        notifications.register_sink(fn)
 
     async def run_startup_tasks(self) -> None:
         """Await every registered startup task, in registration order."""
@@ -498,8 +516,12 @@ def load_extensions(app: FastAPI, module_names: list[str]) -> ExtensionAPI:
     ext = ExtensionAPI(app)
     from tret.services.budgets import budget_alert_post_run_hook, budget_pre_run_gate
 
+    from tret.services.notifications import run_settled_post_run_hook
+
     ext.add_pre_run_gate(budget_pre_run_gate)
     ext.add_post_run_hook(budget_alert_post_run_hook)
+    # Announces `run.settled` to any notification sink (a no-op with none).
+    ext.add_post_run_hook(run_settled_post_run_hook)
     for name in module_names:
         module = importlib.import_module(name)
         module.register(ext)
