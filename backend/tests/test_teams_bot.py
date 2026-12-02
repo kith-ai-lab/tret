@@ -454,7 +454,19 @@ def test_install_creates_the_conversation_and_welcomes_once(client, world, ms):
 def test_welcome_for_a_linked_person_names_the_account(client, world, ms):
     world.link(world.add_user())
     _post(client, _activity("installationUpdate", action="add"))
-    assert "Connected as alice@contoso . example" in json.dumps(sent_cards(ms)[0])
+    text = json.dumps(sent_cards(ms)[0])
+    # The tret account's name, not the Microsoft sign-in name; bot only: cards, no chat.
+    assert "Connected to tret as Alice. Notification and approval cards will arrive here." in text
+    assert "contoso" not in text and "type help" not in text
+
+
+def test_welcome_falls_back_to_the_email_and_keeps_its_dots(client, world, ms):
+    uid = world.add_user("dana.example@example.com")
+    world.update_user(uid, display_name="")
+    world.link(uid)
+    _post(client, _activity("installationUpdate", action="add"))
+    text = json.dumps(sent_cards(ms)[0])
+    assert "Connected to tret as dana.example@example.com. " in text and " . " not in text
 
 
 def test_remove_marks_the_conversation_uninstalled(client, world, ms):
@@ -1284,20 +1296,54 @@ def test_sink_dispatch_is_bounded(world, monkeypatch):
 
 
 # ── second review round ──────────────────────────────────────────────────────
-def test_the_sanitiser_is_linear_and_defangs_every_host_form():
+def test_the_sanitiser_is_linear_and_keeps_text_readable_while_breaking_hosts():
     from tret.teams import cards
 
     for text in ("a." * 50000, "a1." * 50000):
         started = time.perf_counter()
         cards.clean(text)
         assert time.perf_counter() - started < 0.2
-    for text in ("1https://203.0.113.5/x", "reach 203.0.113.5 now", "évil.com", "evil\u3002com", "evil\uff0ecom",
-                 "evil\uff61com", "C:\\x\\y", "x${jndi}"):
+    zw = "\u200b"
+    for dot in (".", "\u3002", "\uff0e", "\uff61"):  # lookalike dots are written as "."
+        assert cards.clean(f"evil{dot}com") == "evil." + zw + "com"
+    assert "évil.com" not in cards.clean("évil.com") and cards.clean("évil.com").replace(zw, "") == "évil.com"
+    assert cards.clean("evil.example") == "evil." + zw + "example"
+    assert cards.clean("evil.example").replace(zw, "") == "evil.example"
+    assert "evil.example" not in cards.clean("see evil.example today")
+    assert cards.clean("report.xlsx").replace(zw, "") == "report.xlsx" and cards.clean("report.xlsx") != "report.xlsx"
+    assert cards.clean("J. Smith") == "J. Smith" and cards.clean("kithailab.com").replace(zw, "") == "kithailab.com"
+    for plain in ("2.1", "v2.1", "44.18", "reach 2.5 now"):
+        assert cards.clean(plain) == plain  # the single dot of a number: exactly as typed
+    # several dots in one run of digits and dots: every one is marked
+    assert cards.clean("203.0.113.5") == "203." + zw + "0." + zw + "113." + zw + "5"
+    assert cards.clean("1.2.3.4/x") == "1." + zw + "2." + zw + "3." + zw + "4/x"
+    assert cards.clean("v1.2.3") == "v1." + zw + "2." + zw + "3"
+    assert "203.0.113.5" not in cards.clean("reach 203.0.113.5 now")
+    for text in ("1https://203.0.113.5/x", "C:\\x\\y", "x${jndi}"):
         out = cards.clean(text)
-        assert "203.0.113.5" not in out and "évil.com" not in out and "evil.com" not in out, out
         assert "://" not in out and "${" not in out
+    # the input's own zero-width and bidi characters go; only the sanitiser's own remain
     assert cards.clean("a\u202eb\u200bc\u2028d\x07e") == "abcde"
+    assert cards.clean("a\u200b.\u200bb") == "a." + zw + "b"
     assert cards.clean("line one\nline\ttwo") == "line one line two"
+
+
+def test_clean_is_linear_on_huge_single_tokens():
+    from tret.teams import cards
+
+    for token in ("x" * 200_000, "a." * 100_000, "1." * 100_000, "." * 200_000, "&" * 200_000, "3.5." * 50_000,
+                  "...." * 50_000, "a1." * 70_000):
+        started = time.perf_counter()
+        cards.clean(token)
+        assert time.perf_counter() - started < 0.05, token[:8]
+
+
+def test_the_inserted_characters_come_after_the_cap():
+    from tret.teams import cards
+
+    out = cards.clean("a.b" * 300)
+    visible = out.replace("\u200b", "")
+    assert len(visible) <= 200 and len(out) <= 200 + out.count("\u200b")
 
 
 def test_a_decision_between_reservation_and_send_ends_with_a_decided_card(client, world, scene, ms, monkeypatch):
@@ -1434,3 +1480,20 @@ def test_a_slow_send_does_not_hold_the_root_lock(client, world, scene, ms, monke
         return reserved
 
     assert world.run(go()) >= 4
+
+
+def test_ampersands_are_marked_so_entities_cannot_decode_into_links():
+    from tret.teams import cards
+
+    zw = "\u200b"
+    out = cards.clean("https&#58;//evil&#46;com and &lt;b&gt;")
+    assert "&#" not in out and "&lt;" not in out and "&" + zw + "#58;" in out
+    assert out.replace(zw, "") == "https&#58;//evil&#46;com and &lt;b&gt;"
+    assert cards.clean("R & D") == "R &" + zw + " D"
+
+
+def test_lookalike_dots_are_seen_by_the_link_filters():
+    from tret.teams import cards
+
+    for text in ("www\u3002evil.com", "www\uff0eevil.com", "www\uff61evil.com"):
+        assert cards.clean(f"see {text} now") == "see now"

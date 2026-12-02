@@ -141,7 +141,11 @@ def message_sender(payload: dict) -> str:
     sender = payload.get("from") if isinstance(payload.get("from"), dict) else {}
     user = sender.get("user") if isinstance(sender.get("user"), dict) else {}
     name = user.get("displayName")
-    return cards.clean(name, MAX_SENDER_CHARS) if isinstance(name, str) else ""
+    if not isinstance(name, str):
+        return ""
+    # For the agent's prompt, not a card: the zero-width characters `clean` inserts
+    # (after dots and ampersands) would only be noise there. Every other protection stays.
+    return cards.clean(name, MAX_SENDER_CHARS).replace(cards.ZWSP, "")
 
 
 def message_link(payload: dict) -> str | None:

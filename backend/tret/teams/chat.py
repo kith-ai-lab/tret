@@ -547,8 +547,7 @@ async def _process_message(
 async def _command(db, command: str, row, user, options) -> None:
     row_id = row.id
     if command == "help":
-        lines = "\n".join(f"{name}: {what}" for name, what in COMMANDS.items())
-        await _notice(db, row, "Send a message to talk to your agent. Commands (send the word alone):\n" + lines)
+        await _say(db, row, cards.help_card(COMMANDS))
     elif command == "new":
         row.chat_conversation_id = None
         await db.commit()

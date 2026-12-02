@@ -28,8 +28,11 @@ CARD_CONTENT_TYPE = "application/vnd.microsoft.card.adaptive"
 REVIEW_IN_APP_SCHEMAS = ("connected_write", "package_map", "draft_section")
 
 _MARKDOWN_CHARS = re.compile(r"[\[\]()*_~`<>\\]")
-_DOTS = frozenset(".\u3002\uff0e\uff61")
+_DOT_TABLE = {0x3002: ".", 0xFF0E: ".", 0xFF61: "."}  # ideographic and fullwidth dots
+_DIGIT_DOT_RUN = re.compile(r"[0-9.]+")
 _DROP_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
+_ASCII_DIGITS = frozenset("0123456789")
+ZWSP = "\u200b"  # inserted by `clean` after a dot inside a word
 
 
 def clean(value: object, limit: int = MAX_TEXT) -> str:
@@ -40,28 +43,49 @@ def clean(value: object, limit: int = MAX_TEXT) -> str:
     Newlines and tabs become spaces; control, format, line- and paragraph-separator
     characters (bidi overrides, zero-width characters) are dropped; Markdown and
     link syntax and `${` are removed; any whitespace-delimited token that holds a
-    scheme (`://`, `:\\`) or starts with `www.` is removed; and EVERY dot-like
-    character between two non-space characters (`.` and its CJK and fullwidth
-    forms) becomes ` . `, so no host (names, IPs, IDN) can auto-link. Then
-    whitespace is folded and the text truncated."""
+    scheme (`://`, `:\\`) or starts with `www.` is removed. Then whitespace is
+    folded and the text capped. Last, one U+200B ZERO WIDTH SPACE is inserted after
+    every `&` (so an HTML entity cannot be decoded into a link) and after every dot
+    (`.`; its CJK and fullwidth forms were turned into `.` first) that sits between
+    two non-space characters, so a host (`evil.example`) is not one linkable token
+    while the text still reads as typed. The one exception is the single dot of a
+    number like `2.1` or `44.18`; `203.0.113.5` and `v1.2.3` get theirs. Insertion
+    comes after the input's own format characters were dropped, so only these
+    remain, and after the cap, so the result is at most `limit` plus the inserted
+    characters."""
     text = str(value if value is not None else "")[: limit * 4]
     text = "".join(" " if ch in "\n\r\t\v\f" else ch for ch in text)
     text = "".join(ch for ch in text if unicodedata.category(ch) not in _DROP_CATEGORIES)
+    # Lookalike dots first, so the `www.` and scheme filters below see them as dots.
+    text = text.translate(_DOT_TABLE)
     text = _MARKDOWN_CHARS.sub(" ", text).replace("${", " ")
     kept = [
         t for t in text.split()
         if "://" not in t and ":\\" not in t and not t.lower().startswith("www.")
     ]
     text = " ".join(kept)
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    # A dot is exempt only when it is the ONLY dot in its run of digits and dots and
+    # has a digit on each side ("2.1", "44.18"). "203.0.113.5", "1.2.3.4/x" and
+    # "v1.2.3" have several, so every dot there is marked. One linear pass.
+    exempt: set[int] = set()
+    for run in _DIGIT_DOT_RUN.finditer(text):
+        if run.group().count(".") == 1:
+            i = run.start() + run.group().index(".")
+            if 0 < i < len(text) - 1 and text[i - 1] in _ASCII_DIGITS and text[i + 1] in _ASCII_DIGITS:
+                exempt.add(i)
     out: list[str] = []
     last = len(text) - 1
     for i, ch in enumerate(text):
-        if ch in _DOTS and 0 < i < last and not text[i - 1].isspace() and not text[i + 1].isspace():
-            out.append(" . ")
-        else:
-            out.append(ch)
-    text = " ".join("".join(out).split())
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+        out.append(ch)
+        if ch == "&":
+            out.append(ZWSP)  # `&lt;` or `&#46;` cannot be decoded into markup or a link
+        elif ch == ".":
+            before, after = (text[i - 1] if i > 0 else " "), (text[i + 1] if i < last else " ")
+            if not before.isspace() and not after.isspace() and i not in exempt:
+                out.append(ZWSP)
+    return "".join(out)
 
 
 clip = clean
@@ -210,13 +234,58 @@ def overflow_card(workspace_name, open_url) -> dict:
     )
 
 
-def welcome_card(linked: bool, label, open_url) -> dict:
-    text = (
-        f"Connected as {clip(label, 100)}. Approval cards will arrive here."
-        if linked
-        else "Open the tret tab and connect your account to receive notifications."
+def clean_identity(value: object, limit: int = 100) -> str:
+    """A person's OWN tret display name or email, for a card sent only to them.
+
+    Like `clean` it drops control and format characters, Markdown and link syntax
+    (a word-internal underscore stays: it cannot start emphasis), `${`, and any
+    token that holds a scheme, and it caps the length. Unlike `clean` it keeps the
+    dots, so an email address reads as itself. Adaptive Cards 1.4 has no property
+    that turns off link detection, so Teams may still show the address as a mailto
+    link: that is the person's own address, in their own one-to-one chat, and
+    nothing but the stored name or email ever reaches it."""
+    text = str(value if value is not None else "")[: limit * 4]
+    text = "".join(" " if ch in "\n\r\t\v\f" else ch for ch in text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in _DROP_CATEGORIES)
+    text = text.replace("${", " ")
+    out: list[str] = []
+    for i, ch in enumerate(text):
+        if ch == "_" and 0 < i < len(text) - 1 and text[i - 1].isalnum() and text[i + 1].isalnum():
+            out.append(ch)
+        elif _MARKDOWN_CHARS.match(ch):
+            out.append(" ")
+        else:
+            out.append(ch)
+    kept = [t for t in "".join(out).split() if "://" not in t and ":\\" not in t]
+    text = " ".join(kept)
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def welcome_card(linked: bool, account, open_url, *, chat: bool = False) -> dict:
+    """`account`: the tret account's display name (or email), not the Microsoft
+    sign-in name. The second sentence says what is switched on."""
+    if linked:
+        what = (
+            "Send a message here to talk to your agent, or type help."
+            if chat
+            else "Notification and approval cards will arrive here."
+        )
+        text = f"Connected to tret as {clean_identity(account) or 'your account'}. {what}"
+        body = [_title("tret"), {"type": "TextBlock", "text": text, "wrap": True}]
+    else:
+        body = [_title("tret"), _text("Open the tret tab and connect your account to receive notifications.")]
+    return _card(body, [_open(open_url, "Open tret")])
+
+
+def help_card(commands: dict[str, str]) -> dict:
+    """The command list: one fact per command, so each sits on its own line (text
+    put through `clean` would fold the line breaks)."""
+    return _card(
+        [
+            _text("Send a message to talk to your agent. To use a command, send the word on its own."),
+            {"type": "FactSet", "facts": [{"title": name, "value": clean(what)} for name, what in commands.items()]},
+        ]
     )
-    return _card([_title("tret"), _text(text)], [_open(open_url, "Open tret")])
 
 
 def notice_card(text) -> dict:

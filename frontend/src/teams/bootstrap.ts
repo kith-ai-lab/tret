@@ -2,7 +2,8 @@
  *  is framed; the TeamsJS SDK is loaded with a dynamic `import()` so it is a
  *  separate chunk that normal (non-Teams) users never download. */
 
-import { LIGHT_ONLY } from '../brand'
+import { BRAND, LIGHT_ONLY } from '../brand'
+import { themeAttributes, themeFollower } from './theme'
 import { cleanLinkHints, type LinkHints } from './linkParams'
 import { safeSubPagePath } from './subPage'
 import {
@@ -54,20 +55,32 @@ export async function initializeTeamsJs(): Promise<TeamsJs> {
 
 // ── Theme ───────────────────────────────────────────────────────────────────
 
-/** Teams theme names: `default` is light, `dark` and `contrast` render dark. */
+/** Put the host's theme on `<html>` through the app's own mechanism: the `data-theme`
+ *  attribute (App.tsx's useTheme and index.html use the same one), without writing
+ *  the stored preference. The theme toggle is hidden inside Teams, so the host
+ *  always decides here. A light-only brand has no dark palette, so its layer is
+ *  dropped while the host is dark (see `themeAttributes`). */
 export function applyTeamsTheme(theme: string | undefined): void {
   const root = document.documentElement
-  // Same mechanism as App.tsx's useTheme, minus the localStorage write: the host
-  // owns the theme here, and the person's own preference stays untouched.
-  if (!LIGHT_ONLY && (theme === 'dark' || theme === 'contrast')) root.setAttribute('data-theme', 'dark')
+  const attrs = themeAttributes(theme, BRAND, LIGHT_ONLY)
+  if (attrs.theme) root.setAttribute('data-theme', attrs.theme)
   else root.removeAttribute('data-theme')
+  if (attrs.brand) root.setAttribute('data-brand', attrs.brand)
+  else root.removeAttribute('data-brand')
 }
 
 async function followHostTheme(teams: TeamsJs): Promise<void> {
+  // The change handler first, on its own: it must not depend on the context call.
+  // A change that arrives while the context call is pending wins over its older value.
+  const follower = themeFollower(applyTeamsTheme)
+  try {
+    teams.app.registerOnThemeChangeHandler((theme) => follower.fromChange(theme))
+  } catch {
+    /* an old host without the handler: the theme at start-up still applies */
+  }
   try {
     const context = await teams.app.getContext()
-    applyTeamsTheme(context.app.theme)
-    teams.app.registerOnThemeChangeHandler((theme) => applyTeamsTheme(theme))
+    follower.fromContext(context.app.theme)
   } catch {
     /* no context: keep whatever the page already has */
   }
