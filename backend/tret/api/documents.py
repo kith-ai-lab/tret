@@ -7,6 +7,7 @@ sanitisation, and text extraction is bounded in output and in wall time.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -25,7 +26,7 @@ from tret.api.connections import USE_ACTION, require_connections_gate
 from tret.api.workspace import WorkspaceContext, current_project, current_workspace, project_in_workspace
 from tret.config import get_settings
 from tret.db.engine import get_db
-from tret.db.models import Dataset, DatasetRow, Document, User
+from tret.db.models import Dataset, DatasetRow, Document, Project, User
 from tret.services.connections import (
     GDRIVE,
     M365,
@@ -183,13 +184,56 @@ async def upload_document(
 
     filename = safe_filename(file.filename)
     settings = get_settings()
-    store = get_store(settings)
+    get_store(settings)  # a storage misconfiguration fails here, before anything is spooled
     # The spool always lives on local disk (it bounds memory while hashing); the
     # store then takes the file: a rename on the local backend, an upload plus a
     # move into the cache on s3.
     storage_dir = Path(settings.storage_dir).resolve()
     storage_dir.mkdir(parents=True, exist_ok=True)
     temp_path, sha, size = await _spool_upload(file, storage_dir)
+    doc = await _store_spooled(
+        db, project=project, temp_path=temp_path, sha=sha, size=size, filename=filename,
+        content_type=file.content_type, user_id=user.id,
+    )
+    return _doc_out(doc)
+
+
+async def _store_spooled(
+    db: AsyncSession,
+    *,
+    project: Project,
+    temp_path: Path,
+    sha: str,
+    size: int,
+    filename: str,
+    content_type: str | None,
+    user_id: uuid.UUID,
+) -> Document:
+    """Store a spooled temp file as a document and extract its text: the part of
+    an upload after the bytes are on disk, shared with `store_document_file`. The
+    temp file is moved into the store, or deleted on any failure."""
+    try:
+        return await _store_spooled_inner(
+            db, project=project, temp_path=temp_path, sha=sha, size=size, filename=filename,
+            content_type=content_type, user_id=user_id,
+        )
+    finally:
+        temp_path.unlink(missing_ok=True)  # a no-op once the store has moved it
+
+
+async def _store_spooled_inner(
+    db: AsyncSession,
+    *,
+    project: Project,
+    temp_path: Path,
+    sha: str,
+    size: int,
+    filename: str,
+    content_type: str | None,
+    user_id: uuid.UUID,
+) -> Document:
+    settings = get_settings()
+    store = get_store(settings)
     if size == 0:
         temp_path.unlink(missing_ok=True)
         raise HTTPException(422, "The uploaded file is empty")
@@ -201,7 +245,7 @@ async def upload_document(
     except ValueError:
         temp_path.unlink(missing_ok=True)
         raise HTTPException(400, "Invalid filename") from None
-    content_type = safe_content_type(file.content_type)
+    content_type = safe_content_type(content_type)
     try:
         await store.put(key, temp_path, content_type=content_type, move=True)
     except BaseException:
@@ -218,11 +262,70 @@ async def upload_document(
         sha256=sha,
         byte_size=size,
         data=storage_path.read_bytes(),
-        uploaded_by=user.id,
+        uploaded_by=user_id,
     )
     db.add(doc)
     await db.commit()
-    return _doc_out(doc)
+    return doc
+
+
+async def delete_stored_documents(db: AsyncSession, document_ids: list[uuid.UUID]) -> None:
+    """Delete documents this process just stored (the Teams bot, when the turn they
+    were for could not start): the rows, then each blob that nothing else references."""
+    if not document_ids:
+        return
+    store = get_store(get_settings())
+    docs = (await db.execute(select(Document).where(Document.id.in_(document_ids)))).scalars().all()
+    keys = {d.storage_key for d in docs if d.storage_key}
+    for doc in docs:
+        await db.delete(doc)
+    await db.commit()
+    for key in keys:
+        await delete_blob_unless_referenced(db, store, key)
+    await db.commit()
+
+
+async def store_document_file(
+    db: AsyncSession,
+    *,
+    path: Path,
+    filename: str | None,
+    content_type: str | None,
+    user_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Document:
+    """Store a file already on local disk exactly like `POST /api/documents`
+    (the Teams bot's file intake): the same size cap, filename and content-type
+    sanitising, hashing, storage and text extraction. `path` is consumed: it is
+    moved into the store, or deleted when anything fails."""
+    project = await current_project(db, workspace_id)
+    if project is None:
+        path.unlink(missing_ok=True)
+        raise HTTPException(500, "No project exists")
+    safe_name = safe_filename(filename)
+    get_store(get_settings())  # fail on a storage misconfiguration before copying anything
+    storage_dir = Path(get_settings().storage_dir).resolve()
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = storage_dir / f".incoming-{uuid.uuid4().hex}.part"
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with path.open("rb") as src, temp_path.open("wb") as sink:
+            while chunk := await asyncio.to_thread(src.read, UPLOAD_CHUNK_BYTES):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise _too_large()
+                digest.update(chunk)
+                sink.write(chunk)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        path.unlink(missing_ok=True)
+    return await _store_spooled(
+        db, project=project, temp_path=temp_path, sha=digest.hexdigest(), size=total,
+        filename=safe_name, content_type=content_type, user_id=user_id,
+    )
 
 
 class ImportItem(BaseModel):

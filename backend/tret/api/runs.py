@@ -484,8 +484,14 @@ async def cancel_run(
     ctx: WorkspaceContext = Depends(current_workspace),
     db: AsyncSession = Depends(get_db),
 ):
+    return await cancel_run_for(db, run_id, ctx.id)
+
+
+async def cancel_run_for(db: AsyncSession, run_id: uuid.UUID, workspace_id: uuid.UUID) -> dict:
+    """The body of `POST /api/runs/{id}/cancel`, callable without a request (the
+    Teams bot's `stop` uses it): 404 for a run outside the workspace."""
     run = await db.get(Run, run_id)
-    if run is None or await project_in_workspace(db, run.project_id, ctx.id) is None:
+    if run is None or await project_in_workspace(db, run.project_id, workspace_id) is None:
         raise HTTPException(404, "Run not found")
     if run.status not in NON_TERMINAL_STATUSES:
         return {"ok": True, "live": False, "marked": False}
@@ -529,5 +535,5 @@ async def cancel_run(
     await get_event_bus().publish(run_id, RunEvent("error", {"message": CANCEL_ORPHAN_ERROR}))
     # Same as the sweep: this is the run's only terminal path, so post-run
     # hooks (billing, holds) must fire here or never.
-    await get_extension_registry().run_post_run_hooks(db, run, ctx.id)
+    await get_extension_registry().run_post_run_hooks(db, run, workspace_id)
     return {"ok": True, "live": False, "marked": True}

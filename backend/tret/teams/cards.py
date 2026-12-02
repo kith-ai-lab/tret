@@ -223,6 +223,71 @@ def notice_card(text) -> dict:
     return _card([_text(text)])
 
 
+def workspace_picker_card(choices: list[tuple[str, str]]) -> dict:
+    """`choices`: (workspace id, name). The click arrives as verb `chat.workspace`."""
+    return _card(
+        [
+            _title("Which workspace?"),
+            _text("Pick the workspace this chat works in, then send your message again."),
+            {
+                "type": "Input.ChoiceSet",
+                "id": "workspace_id",
+                "style": "compact",
+                "isRequired": True,
+                "value": choices[0][0] if choices else "",
+                "choices": [{"title": clean(name, 100) or "workspace", "value": wid} for wid, name in choices],
+            },
+        ],
+        [{"type": "Action.Execute", "title": "Use this workspace", "verb": "chat.workspace", "data": {}}],
+    )
+
+
+def message_action_card(choices: list[tuple[str, str]], selected: str) -> dict:
+    """The "Send to tret" dialog. `choices`: (workspace id, name). Submitted with
+    `Action.Submit` (the only action a message-extension dialog supports). It never
+    carries the source message."""
+    return _card(
+        [
+            _text("tret will reply in your chat with the bot."),
+            {
+                "type": "Input.ChoiceSet",
+                "id": "workspace_id",
+                "label": "Workspace",
+                "style": "compact",
+                "isRequired": True,
+                "value": selected,
+                "choices": [{"title": clean(name, 100) or "workspace", "value": wid} for wid, name in choices],
+            },
+            {
+                "type": "Input.Text",
+                "id": "instruction",
+                "label": "Instruction",
+                "isMultiline": True,
+                "maxLength": 2000,
+                "placeholder": "What should tret do with this message?",
+            },
+        ],
+        [{"type": "Action.Submit", "title": "Send"}],
+    )
+
+
+def busy_card(run_id) -> dict:
+    return _card(
+        [_text("Still working on the last message.")],
+        [{"type": "Action.Execute", "title": "Stop", "verb": "chat.stop", "data": {"run_id": str(run_id)}}],
+    )
+
+
+def answer_card(open_url: str, waiting_findings: int = 0) -> dict:
+    """Sent with the final answer: one button to the session, and a count (never
+    content) when the run left findings waiting for review."""
+    body: list[dict] = []
+    if waiting_findings > 0:
+        noun = "finding is" if waiting_findings == 1 else "findings are"
+        body.append(_text(f"{int(waiting_findings)} {noun} waiting for review in tret."))
+    return _card(body, [_open(open_url)])
+
+
 def as_attachment(card: dict) -> dict:
     return {"contentType": CARD_CONTENT_TYPE, "content": card}
 

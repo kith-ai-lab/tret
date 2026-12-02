@@ -183,6 +183,11 @@ REVISION_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
         (("teams_conversations", None), ("teams_cards", None),
          ("external_identities", "notify_prefs"), ("approvals", "channel")),
     ),
+    (
+        "c5e8a1f4d927",
+        (("teams_conversations", "workspace_id"), ("teams_conversations", "chat_conversation_id"),
+         ("teams_conversations", "active_run_id"), ("teams_conversations", "reply_to_id")),
+    ),
 )
 
 # Every table any known revision creates. Used to tell "empty database" from

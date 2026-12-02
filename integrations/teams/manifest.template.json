@@ -31,18 +31,9 @@
       "scopes": ["personal"]
     }
   ],
-  "configurableTabs": [
-    {
-      "configurationUrl": "https://{{HOST}}/teams/config",
-      "canUpdateConfiguration": true,
-      "scopes": ["team", "groupChat"]
-    }
-  ],
-  "permissions": ["identity"],
   "validDomains": ["{{HOST}}"],
   "webApplicationInfo": {
     "id": "{{CLIENT_ID}}",
     "resource": "{{APP_ID_URI}}"
-  },
-  "showLoadingIndicator": false
+  }
 }

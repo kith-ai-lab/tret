@@ -13,10 +13,26 @@ python integrations/teams/build_package.py \
   --privacy-url https://example.com/privacy --terms-url https://example.com/terms
 ```
 
-Add `--bot-id <bot application id>` to include the notification bot in the
-manifest (personal scope). Without it the package has no `bots` entry. The Teams
-app id defaults to a value derived from the host; set it with `--manifest-id
-<guid>` and put the same value in `TRET_TEAMS_MANIFEST_ID`.
+The package has a personal tab only. Adding tret as a tab in a channel or group
+chat is not supported yet, because a manifest with a channel or group tab must
+declare `supportsChannelFeatures`, which the manifest schema used here does not
+have. If Teams only says "We couldn't parse the app manifest" when you upload a
+package, import it in the Developer Portal for Teams ("Apps", then "Import app"),
+which reports the specific errors.
+
+Optional flags:
+
+- `--bot-id <bot application id>`: include the bot in the manifest (personal
+  scope), for notifications and approval cards. Without it the package has no
+  `bots` entry.
+- `--manifest-id <guid>` (also spelled `--app-id`): the Teams app id. It defaults
+  to a value derived from the host. Put the same value in
+  `TRET_TEAMS_MANIFEST_ID` so cards can open the tab.
+- `--chat`: for the conversational bot (`TRET_TEAMS_BOT_CHAT`). Lets the bot
+  receive files and lists its commands (`help`, `new`, `workspace`, `stop`). Needs
+  `--bot-id`.
+- `--message-action`: adds the "Send to tret" message action
+  (`TRET_TEAMS_BOT_MESSAGE_ACTION`). Needs `--bot-id` and `--chat`.
 
 The result is `tret-teams.zip` in the current directory. Upload it to Teams as
 a custom app.

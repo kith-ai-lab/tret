@@ -481,6 +481,21 @@ def decided_card_for(f: Finding, workspace_name: str, approval: Approval, approv
 
 
 async def _on_run_settled(db: AsyncSession, workspace_id: uuid.UUID, payload: dict) -> None:
+    from tret.teams import chat
+
+    run_id = payload["run_id"]
+    # A run started from the Teams chat: its answer is delivered in that chat.
+    # With no live bridge (the process restarted mid-run) deliver it here; with
+    # one, the bridge does. Either way there is no extra "run finished" card.
+    started_here = (
+        await db.execute(select(TeamsConversation).where(TeamsConversation.active_run_id == str(run_id)))
+    ).scalar_one_or_none()
+    if started_here is not None:
+        if str(run_id) not in chat.live_bridges():
+            await chat.interrupted_run(db, started_here, run_id)
+        return
+    if chat.was_started_from_teams(run_id):
+        return
     run = await db.get(Run, payload["run_id"])
     if (
         run is None

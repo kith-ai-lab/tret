@@ -6,9 +6,10 @@ set the settings in step 2.
 
 ## What you get
 
-A signed-in Teams user opens tret from the Teams app bar (a personal tab) or
-adds it to a team channel or group chat (a configurable tab). The tab is the
-normal tret web app shown in a frame (an iframe) inside Teams.
+A signed-in Teams user opens tret from the Teams app bar (a personal tab). The
+tab is the normal tret web app shown in a frame (an iframe) inside Teams. The
+package offers a personal tab only: adding tret as a tab in a channel or group
+chat is not supported yet.
 
 Browsers do not send tret's session cookie to a frame that sits on another
 site, so the tab signs in differently:
@@ -168,16 +169,16 @@ chose the other form in step 1), `--name` (default `tret`, 30 characters at
 most), `--version` and `--out` (default `tret-teams.zip`). The script checks
 its inputs and stops with a message if one is wrong.
 
-The manifest points Teams at two pages that tret serves:
+The manifest points Teams at one page that tret serves:
 
 - `https://app.example.com/?inTeams=1` is the tab itself. The `inTeams=1` flag
   lets Teams mobile, which loads tabs as a top-level page rather than in a
   frame, start Teams sign-in.
-- `https://app.example.com/teams/config` is the page shown when someone adds
-  the tab to a channel or chat. It reads "Press Save to add tret to this
-  channel. Everyone in the channel signs in with their own account."
 
-A third page, `https://app.example.com/teams/link`, is the account-link popup
+tret also serves a `/teams/config` page, for adding the tab to a channel or chat.
+The manifest does not use it (see "What does not work yet").
+
+A second page, `https://app.example.com/teams/link`, is the account-link popup
 from step 4. The tab opens it, not the manifest, which is why it must be a
 registered redirect URI in step 1.
 
@@ -324,11 +325,144 @@ this one." and decides nothing.
 - A card needs the person to have installed the app for themselves and linked
   their account. Someone who removes the app stops receiving cards.
 
+## Chat with the bot
+
+Optional, on top of the notification bot. Set `TRET_TEAMS_BOT_CHAT=true` (the bot
+itself must be enabled). Without it the bot answers a message with a short notice.
+Rebuild the package with `--bot-id <id> --chat` so Teams lets people attach files
+and shows the commands.
+
+**What a message does.** A linked person writes to the bot in their one-to-one
+chat. tret starts a turn in an ordinary tret chat session, owned by that person
+and visible in the app's session list, and streams the agent's reply into the
+chat. It runs the same checks as sending a message in the app. Someone who has not
+connected their account gets only a card asking them to; nothing they wrote is
+used. A message that is not from a one-to-one chat is ignored.
+
+**Commands.** Send the word alone: `help`, `new` (start a new session), `workspace`
+(pick the workspace from a card), `stop` (stop the reply being written). A person
+who belongs to more than one workspace is asked to pick one first, and has to send
+the message again afterwards. A message longer than 32,000 characters is refused.
+
+**Files.** Files attached in Teams (up to 5 per message, 25 MB each) are stored as
+documents in the chosen workspace and attached to the turn, like an upload in the
+app. They are fetched only from hosts in `TRET_TEAMS_FILE_HOSTS` (default
+`sharepoint.com`, subdomains included), over https, with no credentials, and are
+never fetched through redirects. Pasted images and other attachments are ignored.
+A file that cannot be read stops the message: no turn is started.
+
+**Streaming.** The reply appears as it is written, updated about once a second.
+Teams closes a stream 10 minutes after it starts, so tret closes it at 8 minutes
+with what has been written, and sends the complete answer as a new message when the
+run ends. If Teams refuses streaming, the complete answer arrives as one message at
+the end. Every answer comes with an "Open in tret" button, and a line saying how
+many findings are waiting for review when the run recorded any.
+
+**What goes to Teams.**
+- The reply text, sent as the agent wrote it. Teams stores it in your organisation's
+  tenant, and Teams may preview links in it.
+- Tool activity is not sent: while the agent works the chat only says it is working.
+- When a run fails, the chat says "The run failed. Open tret for details." and
+  nothing from the error itself. A stopped run says "Stopped."
+- Answers over 20,000 characters are cut, with a note to open tret.
+- Findings are reviewed in tret or from the approval cards, not from the chat.
+- Before the first update, before the final answer and before any message that
+  repeats text, and then about every 30 seconds while a reply is streaming (and on
+  every keepalive), tret checks again that the person is still linked, active, and
+  a member of the workspace, and that the workspace has not been archived or
+  switched off. Text can therefore keep streaming for up to about 30 seconds after
+  access is lost. When the check fails, the chat only says "Open tret to see this
+  answer." The same check also notices a run that has finished without tret seeing
+  its end, and delivers its reply.
+- The "Send to tret" action passes other people's text to the agent as quoted
+  material, marked as not being instructions. That reduces the risk of someone
+  steering the agent through a message, but does not remove it: review what the
+  agent produces, especially if it can write files or call connected tools.
+
+**One reply at a time.** While a reply from the bot is being written, or while a
+message is still being started (downloading its files, say), a new message (or "Send
+to tret") is answered with "still working" and, once there is a run, a Stop button. Stop works
+on that reply, or on a reply to the same session that the same person started in
+the app.
+
+**Messages are handled in the background.** Teams gets its answer at once; files
+are downloaded and the run is started afterwards. A message Teams delivers twice is
+handled once. All attached files are checked and downloaded before any is stored; if
+one fails, none is kept. If the message cannot start a run after the files were
+stored (the session is busy, or tret is restarting), the stored copies are deleted
+again.
+
+**Limits.**
+- Only one-to-one chats are served. Channels and group chats are not.
+- Pasted images are not read yet.
+- The bridge uses the process's in-process event bus, so use a single machine.
+- After a clean shutdown, a person whose reply was being written gets "tret
+  restarted while working on this. Send your message again." at shutdown, and
+  nothing more after the restart. That is one short attempt (2 seconds); if it
+  cannot be sent in time they hear nothing and have to write again.
+- After a crash or a kill, tret tells the person after it comes back up that the
+  run was interrupted (or delivers the reply, if the run had finished).
+- Shutdown takes up to about 11 seconds longer with the bot on (notifications 5,
+  messages 1, bridges 2, restart notices 3). Make sure your platform's kill timeout
+  (Fly's `kill_timeout`) covers `TRET_SHUTDOWN_DRAIN_SECONDS` plus about 15 seconds.
+- Files that were being downloaded when tret was killed leave temporary files in the
+  storage directory. tret removes ones older than an hour at start-up.
+- Teams file download links currently work without a token. From 1 March 2027
+  Microsoft requires a token obtained with a certificate or a managed identity.
+  This version does not implement that, so file intake will stop working then
+  unless it is updated.
+
+## Send a message to tret
+
+Optional, on top of chat. Set `TRET_TEAMS_BOT_MESSAGE_ACTION=true` (the bot and
+`TRET_TEAMS_BOT_CHAT` must be on) and rebuild the package with
+`--bot-id <id> --chat --message-action`. On any Teams message, "..." then
+"Send to tret" opens a small dialog: pick the workspace, say what tret should do
+(or leave it blank for a summary and next steps), and send.
+
+**What it does.** tret starts a new chat session in the workspace you chose,
+owned by you, seeded with that message. The answer arrives in your one-to-one chat
+with the bot, as a plain message with an "Open in tret" button, and never in the
+conversation the message came from. Nothing is posted there. Follow-up messages in
+your chat with the bot continue that session.
+
+**What the agent sees.** Your instruction, then the message's text, marked as
+quoted material (with the sender's name and the link to the message when Teams
+gives one) and not as instructions. The message text is capped at 16,000 characters.
+
+**Requirements and limits.**
+- You must have opened a chat with the bot first, because the answer has nowhere to
+  go otherwise.
+- Your Microsoft account must be connected to tret, as for the other features.
+- One reply at a time: while tret is still answering your last message, the dialog
+  says so.
+- The answer is not streamed. You get a short "working" note, then the answer.
+- The message's text is copied into the tret workspace you choose. That is your
+  responsibility, the same as pasting it there yourself.
+
 ## What does not work yet
 
+- Adding tret as a tab in a team channel or group chat. A manifest with a
+  channel or group tab has to declare `supportsChannelFeatures` (tier 1), which the
+  manifest schema this package uses does not have, and Teams rejects the upload
+  with "We couldn't parse the app manifest". The package therefore has a personal
+  tab only.
 - Besides the tab, the only Teams surface is the optional notification bot
-  (see "Notifications and approval cards (bot)"). There is no message extension,
-  and the bot does not answer questions yet.
+  (see "Notifications and approval cards (bot)") and, if you turn it on, chat with
+  the bot (see "Chat with the bot") and a "Send to tret" message action (see "Send a
+  message to tret"). Notifications, cards and chat are for one-to-one chats only.
+- Channels and group chats are not served by the bot. Only the message action works
+  from them, and its answer goes to your one-to-one chat.
+- Pasted images are not read.
+- The workspace switch for Teams notifications (`teams_notifications` in the
+  workspace settings) has no admin screen yet.
+- File intake depends on Teams download links that work without a token. From
+  1 March 2027 Microsoft requires a token obtained with a certificate or a managed
+  identity, which this version does not implement.
+- The bridge and the notifier run inside one tret process: multi-machine
+  deployments are not supported.
+- The "Send to tret" dialog cannot choose the agent; it uses the workspace's
+  default chat agent.
 - Billing and credit purchase screens, and connecting file sources, show an
   "Open tret in your browser to use this" note inside the tab. Open tret in a
   browser for these.
@@ -343,6 +477,10 @@ this one." and decides nothing.
   no tret account needs one created first, by an admin or an invite.
 
 ## Troubleshooting
+
+- **Teams says "We couldn't parse the app manifest".** That message does not say
+  why. Import the same zip in the Developer Portal for Teams ("Apps", then "Import
+  app"): it reports the specific errors.
 
 **The tab is blank, or Teams says it refused to connect.** The frame hosts are
 not set, or the response still carries the default headers. Check that

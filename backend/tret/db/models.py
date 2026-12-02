@@ -162,6 +162,18 @@ class TeamsConversation(Base):
     service_url: Mapped[str] = mapped_column(Text, nullable=False)
     conversation_type: Mapped[str] = mapped_column(Text, nullable=False, default="personal")
     installed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # The conversational bot (tret/teams/chat.py): the workspace this person
+    # chats in, the tret chat session their messages go to, the run being relayed
+    # right now (text, no FK: it is only compared), and the Teams activity id of
+    # the message that run answers.
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="SET NULL")
+    )
+    chat_conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL")
+    )
+    active_run_id: Mapped[str | None] = mapped_column(Text)
+    reply_to_id: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = created_at_col()
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow, nullable=False)
 

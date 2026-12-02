@@ -31,14 +31,19 @@ def is_draining(app: FastAPI | None) -> bool:
     return bool(getattr(app.state, "draining", False))
 
 
+def drain_refusal() -> HTTPException:
+    """The 503 a request gets while this process is shutting down."""
+    return HTTPException(
+        503,
+        "The server is restarting for a deploy; retry in a few seconds.",
+        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+    )
+
+
 def refuse_if_draining(request: Request) -> None:
     """Raise 503 when this process is shutting down; no-op otherwise.
 
     Usable directly (`refuse_if_draining(request)`) or as a dependency.
     """
     if is_draining(request.app):
-        raise HTTPException(
-            503,
-            "The server is restarting for a deploy; retry in a few seconds.",
-            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
-        )
+        raise drain_refusal()

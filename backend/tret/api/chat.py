@@ -9,6 +9,7 @@ drafts behind the approval gate.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -359,13 +360,19 @@ async def list_conversations(
     return [_conversation_out(c) for c in convs]
 
 
-@router.post("")
-async def create_conversation(
-    body: CreateConversationBody,
-    user: User = Depends(current_user),
-    ctx: WorkspaceContext = Depends(current_workspace),
-    db: AsyncSession = Depends(get_db),
-):
+async def create_chat_session(
+    db: AsyncSession,
+    *,
+    user: User,
+    workspace: WorkspaceContext,
+    harness_id: uuid.UUID | None = None,
+    folders: list[FolderRef] | None = None,
+    group_id: uuid.UUID | None = None,
+) -> Conversation:
+    """Create a chat session (the body of `POST /api/chat`), callable without a
+    request: the Teams bot uses it too. Raises the route's HTTPExceptions."""
+    ctx = workspace
+    body = CreateConversationBody(harness_id=harness_id, folders=folders, group_id=group_id)
     harness = None
     if body.harness_id:
         harness = await db.get(Harness, body.harness_id)
@@ -432,6 +439,20 @@ async def create_conversation(
     )
     db.add(conv)
     await db.commit()
+    return conv
+
+
+@router.post("")
+async def create_conversation(
+    body: CreateConversationBody,
+    user: User = Depends(current_user),
+    ctx: WorkspaceContext = Depends(current_workspace),
+    db: AsyncSession = Depends(get_db),
+):
+    conv = await create_chat_session(
+        db, user=user, workspace=ctx, harness_id=body.harness_id,
+        folders=body.folders, group_id=body.group_id,
+    )
     return _conversation_out(conv, full=True)
 
 
@@ -867,29 +888,56 @@ async def set_conversation_folders(
     return _conversation_out(conv, full=True)
 
 
-@router.post("/{conversation_id}/messages")
-async def send_message(
+class ChatBusyError(HTTPException):
+    """409: a reply is still in progress. The route turns it into the response
+    body it has always sent (`detail` plus `active_run_id`)."""
+
+    def __init__(self, active_run_id: str):
+        super().__init__(409, "A reply is still in progress for this conversation")
+        self.active_run_id = active_run_id
+
+
+async def start_chat_turn(
+    db: AsyncSession,
+    *,
+    user: User,
+    workspace: WorkspaceContext,
     conversation_id: uuid.UUID,
-    body: SendMessageBody,
-    request: Request,
-    user: User = Depends(current_user),
-    ctx: WorkspaceContext = Depends(current_workspace),
-    db: AsyncSession = Depends(get_db),
-):
-    lifecycle.refuse_if_draining(request)
+    text: str,
+    document_ids=(),
+    model_override: str | None = None,
+    objective: str | None = None,
+    continuation: bool = False,
+    draining: bool = False,
+    on_created=None,
+) -> uuid.UUID:
+    """Start one chat turn (the body of `POST /api/chat/{id}/messages`), callable
+    without a request: the Teams bot uses it too. Applies every check the route
+    does (drain refusal, workspace, empty text, objective, attachments, one live
+    reply at a time) and starts the run in the background. Returns the run id.
+
+    `on_created(run_id)`, when given, is awaited after the run is committed and
+    before its execution is launched: a caller that must record something about
+    the run durably before it can possibly settle (the Teams bot's "this run was
+    started from Teams") does it there. A hook that raises is logged and does not
+    stop the run."""
+    ctx = workspace
+    document_ids = list(document_ids)
+    if draining:
+        raise lifecycle.drain_refusal()
     conv = await db.get(Conversation, conversation_id)
     if conv is None or await project_in_workspace(db, conv.project_id, ctx.id) is None:
         raise HTTPException(404, "Conversation not found")
-    text = body.text.strip()
+    text = text.strip()
     if not text:
         raise HTTPException(422, "Empty message")
-    _validate_objective(body.objective)
+    _validate_objective(objective)
 
     # Every attached document must belong to this workspace (same join as
     # api/runs.py; documents carry no workspace_id of their own). Validated
     # before the 409 check / row lock so a rejected send writes nothing.
     # A continuation carries no attachments: it only asks the model to carry on.
-    document_ids = [] if body.continuation else list(dict.fromkeys(body.document_ids))
+    document_ids = [] if continuation else list(dict.fromkeys(document_ids))
     attached_docs: list[Document] = []
     if document_ids:
         found = (
@@ -913,13 +961,7 @@ async def send_message(
     await db.execute(select(Conversation).where(Conversation.id == conv.id).with_for_update())
     active_run_id = await _active_run_id(db, conv.id)
     if active_run_id is not None:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "detail": "A reply is still in progress for this conversation",
-                "active_run_id": active_run_id,
-            },
-        )
+        raise ChatBusyError(active_run_id)
 
     # Engine history: prior user/assistant turns, lean (no tool detail).
     history = [
@@ -947,9 +989,9 @@ async def send_message(
             text,
             history,
             await _capability_catalog(db, ctx.id, conv.project_id),
-            body.model_override,
-            body.objective,
-            body.continuation,
+            model_override,
+            objective,
+            continuation,
         ),
         created_by=user.id,
         document_ids=document_ids,
@@ -962,7 +1004,7 @@ async def send_message(
 
     now = datetime.now(timezone.utc).isoformat()
     user_message: dict = {"role": "user", "content": text, "run_id": None, "ts": now}
-    if body.continuation:
+    if continuation:
         user_message["continuation"] = True
     if attached_docs:
         # Display-only: stored on the message so the UI can show attachments
@@ -978,10 +1020,43 @@ async def send_message(
         conv.title = text[:60] + ("…" if len(text) > 60 else "")
     await db.commit()
 
-    task = asyncio.create_task(_execute_and_record(run.id, conv.id))
+    run_id, conv_id = run.id, conv.id
+    if on_created is not None:
+        try:
+            await on_created(run_id)
+        except Exception:  # noqa: BLE001 - the run exists; it must still start
+            logging.getLogger("tret.chat").warning("on_created hook failed", exc_info=True)
+    task = asyncio.create_task(_execute_and_record(run_id, conv_id))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
-    return {"run_id": str(run.id), "conversation_id": str(conv.id)}
+    return run_id
+
+
+@router.post("/{conversation_id}/messages")
+async def send_message(
+    conversation_id: uuid.UUID,
+    body: SendMessageBody,
+    request: Request,
+    user: User = Depends(current_user),
+    ctx: WorkspaceContext = Depends(current_workspace),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        run_id = await start_chat_turn(
+            db, user=user, workspace=ctx, conversation_id=conversation_id, text=body.text,
+            document_ids=body.document_ids, model_override=body.model_override,
+            objective=body.objective, continuation=body.continuation,
+            draining=lifecycle.is_draining(request.app),
+        )
+    except ChatBusyError as busy:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "A reply is still in progress for this conversation",
+                "active_run_id": busy.active_run_id,
+            },
+        )
+    return {"run_id": str(run_id), "conversation_id": str(conversation_id)}
 
 
 def _own_messages(run: Run) -> list[dict]:
