@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { api, type ChatDraftedFile, type ChatMessage, refusalMessage } from '../../api/client'
 import { MarkdownDoc } from '../shared/MarkdownDoc'
-import { draftKind, draftMime, formatSize, groupDrafts } from './drafts'
+import { draftKind, draftMime, formatSize, groupDrafts, officeKindLabel } from './drafts'
 import { EditButton, EditSavedNote, FileEditor, useFileEdit } from './FileEditing'
 import { HtmlPreview } from './HtmlPreview'
 import { SaveToFolder } from './SaveToFolder'
@@ -57,6 +57,60 @@ function DraftBody({ file, text }: { file: ChatDraftedFile; text: string }) {
   return pre
 }
 
+/** A Word, PowerPoint or Excel file: no text preview, just its name, kind and size. */
+function OfficeCard({
+  file,
+  kind,
+  conversationId,
+  messageIndex,
+  readOnly,
+}: {
+  file: ChatDraftedFile
+  kind: string
+  conversationId: string
+  messageIndex: number
+  readOnly: boolean
+}) {
+  const [note, setNote] = useState<string | null>(null)
+  const download = async () => {
+    try {
+      const blob = await api.fetchFileBlob(`/api/documents/${encodeURIComponent(file.document_id)}/content`)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = file.filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+    } catch {
+      setNote('Could not download the file')
+    }
+  }
+  return (
+    <div className="html-preview deliverable-block draft-card">
+      <div className="html-preview-bar">
+        <span className="html-preview-label">{file.filename}</span>
+        <span className="draft-meta">
+          {kind} · {formatSize(file.byte_size)}
+        </span>
+        <button type="button" onClick={() => void download()}>
+          Download
+        </button>
+        {!readOnly && (
+          <SaveToFolder
+            filename={file.filename}
+            conversationId={conversationId}
+            messageIndex={messageIndex}
+            documentId={file.document_id}
+          />
+        )}
+        {note && <span className="html-preview-status err">{note}</span>}
+      </div>
+    </div>
+  )
+}
+
 function DraftCard({
   file,
   conversationId,
@@ -67,6 +121,39 @@ function DraftCard({
   conversationId: string
   messageIndex: number
   /** Superseded drafts: Open / Copy / Download only. */
+  readOnly?: boolean
+}) {
+  const office = officeKindLabel(file.filename)
+  if (office !== null) {
+    return (
+      <OfficeCard
+        file={file}
+        kind={office}
+        conversationId={conversationId}
+        messageIndex={messageIndex}
+        readOnly={readOnly}
+      />
+    )
+  }
+  return (
+    <TextDraftCard
+      file={file}
+      conversationId={conversationId}
+      messageIndex={messageIndex}
+      readOnly={readOnly}
+    />
+  )
+}
+
+function TextDraftCard({
+  file,
+  conversationId,
+  messageIndex,
+  readOnly = false,
+}: {
+  file: ChatDraftedFile
+  conversationId: string
+  messageIndex: number
   readOnly?: boolean
 }) {
   const [open, setOpen] = useState(false)

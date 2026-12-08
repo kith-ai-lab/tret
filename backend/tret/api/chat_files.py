@@ -66,6 +66,7 @@ from tret.db.engine import get_db, get_session_factory
 from tret.db.models import Conversation, Document, Finding, Project, Run, User, Workspace, WorkspaceMember
 from tret.engine.tools import MAX_CONNECTED_WRITE_CONTENT_BYTES
 from tret.services import connections as connections_service
+from tret.services import working_files
 from tret.services.edition import resolve_edition
 from tret.services.guardrails import resolve_guardrails
 from tret.storage import document_bytes
@@ -256,6 +257,7 @@ async def save_file(
     fence_index: int | None = None
     doc: Document | None = None
     run: Run | None = None
+    binary: bytes | None = None  # an Office file `convert_file` made: saved as its own bytes
     if body.block is not None and body.fence is not None:
         raise HTTPException(422, "send either `block` or `fence`, not both")
     if body.content is not None:
@@ -269,7 +271,14 @@ async def save_file(
         doc = await _drafted_document(db, conv, body.document_id)
         try:
             raw = await document_bytes(doc, get_settings())
-            content = raw.decode("utf-8")
+            if doc.content_type in working_files.OFFICE_CONTENT_TYPES:
+                # A Word, PowerPoint or Excel file the engine made from a draft.
+                # A member edit is text, so it cannot apply to one.
+                if body.content is not None:
+                    raise HTTPException(422, "A Word, PowerPoint or Excel file cannot be edited here")
+                binary, content = raw, ""
+            else:
+                content = raw.decode("utf-8")
         except FileNotFoundError:
             raise HTTPException(404, "Document not found") from None
         except UnicodeDecodeError:
@@ -333,6 +342,8 @@ async def save_file(
         fence=fence_index,
         document_id=str(doc.id) if doc is not None else None,
         edited_from=edited_from,
+        binary=binary,
+        content_type=doc.content_type if binary is not None else None,
     )
 
 
@@ -455,12 +466,16 @@ async def write_block(
     fence: int | None,
     document_id: str | None = None,
     edited_from: dict | None = None,
+    binary: bytes | None = None,
+    content_type: str | None = None,
 ) -> dict:
     """Save one block's bytes: the body of the Save button AND of autosave, so
     the finding, the audit sidecar and the `saved_files` entry are identical.
     `filename` is already safe and carries its extension; with `version` it
-    becomes the conversation's next `<stem>-v<N>.<ext>`."""
-    data = content.encode("utf-8")
+    becomes the conversation's next `<stem>-v<N>.<ext>`. `binary` is an Office
+    file's own bytes (with its `content_type`): it is uploaded from the stored
+    document, hash-checked at approval, instead of as inline text."""
+    data = binary if binary is not None else content.encode("utf-8")
     if not data:
         raise HTTPException(422, "content is empty")
     if len(data) > MAX_CONNECTED_WRITE_CONTENT_BYTES:
@@ -474,7 +489,8 @@ async def write_block(
             conv=conv, run=run, target=target, kind=kind, safe_name=safe_name, content=content,
             data=data, sha=sha, user_id=user_id, auto=auto, message=message, fence=fence,
             document_id=document_id, edited_from=edited_from,
-            content_type=_connected_write_content_type(safe_name),
+            content_type=content_type or _connected_write_content_type(safe_name),
+            as_document=binary is not None,
         )
         db.add(finding)
         await db.flush()
@@ -506,7 +522,7 @@ async def write_block(
 
 def _chat_save_finding(
     *, conv, run, target, kind, safe_name, content, data, sha, user_id, auto, message, fence, content_type,
-    document_id=None, edited_from=None,
+    document_id=None, edited_from=None, as_document=False,
 ) -> Finding:
     finding = Finding(
         run_id=run.id,
@@ -521,7 +537,12 @@ def _chat_save_finding(
             "filename": safe_name,
             "relative_dir": safe_name.rpartition("/")[0],
             "content_type": content_type,
-            "source": {"kind": "inline", "content": content},
+            # An Office file is uploaded from its stored document, never as text.
+            "source": (
+                {"kind": "document", "document_id": document_id, "content_type": content_type}
+                if as_document
+                else {"kind": "inline", "content": content}
+            ),
             "size": len(data),
             "content_sha256": sha,
             "target_kind": kind,
@@ -692,7 +713,8 @@ async def _autosave_drafts(
             continue
         try:
             data = await document_bytes(d, get_settings())
-            out.append((d, data.decode("utf-8")))
+            # An Office file is saved as its own bytes (`write_block(binary=...)`).
+            out.append((d, "" if d.content_type in working_files.OFFICE_CONTENT_TYPES else data.decode("utf-8")))
         except (FileNotFoundError, UnicodeDecodeError):
             continue
         except Exception:  # noqa: BLE001 - one unreadable draft must not cancel the rest of the autosave
@@ -776,6 +798,7 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
                     if not await _has_workspace_role(db, workspace_id, user.id, "approver"):
                         log.debug("autosave of conversation %s skipped: sender is not an approver", conversation_id)
                         return saved
+                    office = what == "draft" and ref.content_type in working_files.OFFICE_CONTENT_TYPES
                     saved.append(
                         await write_block(
                             db,
@@ -793,6 +816,8 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
                             message=first,
                             fence=ref if what == "fence" else None,
                             document_id=str(ref.id) if what == "draft" else None,
+                            binary=await document_bytes(ref, settings) if office else None,
+                            content_type=ref.content_type if office else None,
                         )
                     )
                 except Exception:  # noqa: BLE001 - one block never stops the others, nor the turn

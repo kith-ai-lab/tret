@@ -65,10 +65,35 @@ class Target:
     addresses: tuple[str, ...]
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _embedded_ipv4(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return None
+    if ip in _NAT64:
+        return str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    if ip.sixtofour is not None:
+        return str(ip.sixtofour)
+    if ip.teredo is not None:
+        # (server, client); the client is where the packet ends up.
+        return str(ip.teredo[1])
+    return None
+
+
 def _is_public(address: str) -> bool:
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
+        return False
+    # An IPv6 address that carries an IPv4 address inside it (NAT64, 6to4,
+    # Teredo) is routed to that IPv4 address by a gateway, and the stdlib
+    # calls the wrapper global whatever is inside. It is public only if the
+    # address it carries is. Belt and braces: current Python 3.12 and 3.13
+    # already report these wrappers as not global, older releases did not,
+    # and this decision should not depend on the interpreter's patch level.
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None and not _is_public(embedded):
         return False
     # `is_global` closes what the denylist below misses, e.g. CGNAT 100.64.0.0/10.
     return ip.is_global and not (

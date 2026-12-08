@@ -62,6 +62,13 @@ for what to check on an existing install.
 
 ### Added
 
+- **Word, PowerPoint and Excel files from chat.** A new `convert_file` tool turns a file the agent
+  drafted with `draft_file` into an Office file: Markdown to `.docx` or `.pptx` (a level 1 or 2
+  heading starts each slide), CSV to `.xlsx` (one sheet, bold frozen header, clean numbers typed,
+  leading-zero and long digit strings kept as text; a cell starting with `=`, `+`, `-` or `@` is
+  stored as text, never a formula). The analysis sandbox is unchanged. The file shows under the
+  reply with a Download button, saves to the session folder like any draft (as its own bytes, not
+  text), and a re-conversion replaces the earlier file. Added to existing Chat Assistants.
 - **Chat: files Tret drafts show under its reply.** Files written with `draft_file` used to stay
   out of sight. Each reply now lists them under "Files Tret drafted", with Open (HTML only in the
   sandboxed preview), Copy, Download, Save and Edit. `GET /api/chat/{id}` gives each assistant
@@ -681,6 +688,19 @@ for what to check on an existing install.
 
 ### Fixed
 
+- **The number check no longer strips true facts about a file Tret drafted.** New `measure_file`
+  tool (seeded on the Chat Assistant, backfilled on existing workspaces) reports a drafted file's
+  characters, words, lines and bytes, plus CSV rows and columns and HTML visible text and
+  headings. `draft_file` now reports characters as well as bytes (and KB), and `measure_file`,
+  `draft_file` and `convert_file` pass their measured figures to the engine as data. They back only
+  a statement of length, size or count ("14,200 characters", "Rows: 12"), never another figure such
+  as "23%", and never the file's content or name. Counts under 100 of the output's own tabs,
+  sections, headings and slides pass once a run has drafted or converted a file ("panels" does
+  not). A valid ISO date in a source (`2026-09-11`) supports "11 September 2026" and its year, not
+  a bare "11%". The rewrite request points to `measure_file` when it is available. `draft_file`
+  refuses Word, PowerPoint, Excel and PDF names (use `convert_file`); `convert_file` takes a source
+  of at most 1 MiB and a CSV of at most 200,000 cells, and measure and convert follow the same
+  document scope as `read_document`.
 - **Teams display fixes.** The bot's `help` reply is now a card with one line per command (the text had been run together). The welcome card names the tret account ("Connected to tret as ...") instead of the Microsoft sign-in name, and says whether the bot sends notifications only or chats. Inside dark-mode Teams the tab now follows the host theme, including on the Kith Climate build, whose light-only brand layer is set aside while the host is dark.
 - **Stop ends a run promptly.** Cancelling used to take effect only between model calls, so a
   reply already streaming ran to its output limit and its tool calls still executed. The engine

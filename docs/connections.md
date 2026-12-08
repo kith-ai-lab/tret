@@ -273,7 +273,9 @@ Every save records a `connected_write` finding on the run (visible on the reply)
 sha256 of the bytes uploaded for every source kind (`payload.upload.sha256`). A long file is
 built across several calls with the `draft_file` tool (`mode` create or append; stored as a
 document with `source_kind` "generated") and saved with
-`propose_connected_write(document_id=...)`. The "Save to folder" button posts to
+`propose_connected_write(document_id=...)`. For a Word, PowerPoint or Excel file the agent
+drafts Markdown or CSV and calls `convert_file`, which stores the Office file as a new generated
+document; Save uploads its bytes unchanged. The "Save to folder" button posts to
 `POST /api/chat/{id}/files`, which uses the same finding and upload pipeline; the member who
 clicks is the approver (recorded as an approval that is not a review, so saving a file is not
 quality evidence about the model). With nowhere to save it answers 409

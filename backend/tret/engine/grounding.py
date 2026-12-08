@@ -92,11 +92,12 @@ _NUMBER_RE = re.compile(
 # `\d{4}-\d{2}-\d{2}` — an ISO date. A date is not a claimed figure ("filed on
 # 2026-09-11" is not citing the numbers 2026, 9 and 11 as data), so any
 # `_NUMBER_RE` match that falls inside a span this pattern covers is dropped
-# in `_iter_number_tokens` rather than treated as evidence or as something a
-# reply must ground. Deliberately narrow (exactly this shape) rather than
-# trying to recognise dates in general — a real value that merely resembles
-# part of a date (a four-digit year on its own, `2026` with no `-09-11`
-# attached) is still a number and still matches.
+# in `_scan_tokens` rather than treated as something a reply must ground.
+# Evidence keeps the dates it holds apart from its numbers (`extract_dates`,
+# `EvidenceSet.dates`): a source that says `2026-09-11` supports "11 September
+# 2026" and "2026", never a bare "11%". Only a VALID date counts (month 1-12,
+# day 1-31); `1234-56-78` is dropped from evidence altogether. A four-digit year
+# on its own (`2026` with no `-09-11` attached) is still a plain number.
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 # Below this, a bare integer (no decimal point) is exempt — "3 tools", "we
@@ -167,6 +168,16 @@ def _has_unit_or_currency(text: str, start: int, end: int) -> bool:
     return i >= 0 and text[i] in _CURRENCY_CHARS
 
 
+def extract_dates(text: str) -> set[tuple[int, int, int]]:
+    """`(year, month, day)` of every valid ISO date in `text` (month 1-12, day 1-31)."""
+    out: set[tuple[int, int, int]] = set()
+    for m in _ISO_DATE_RE.finditer(text or ""):
+        year, month, day = (int(p) for p in m.group().split("-"))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            out.add((year, month, day))
+    return out
+
+
 def _scan_tokens(text: str, *, lenient: bool = False) -> list[_Tok]:
     """Every numeric token in `text` with its position, in order.
 
@@ -174,7 +185,8 @@ def _scan_tokens(text: str, *, lenient: bool = False) -> list[_Tok]:
     the run saw includes every number, small ones and ordinals too):
 
     * a markdown list ordinal at the start of its line (`1. `, `2) `);
-    * any piece of an ISO date (`_ISO_DATE_RE`) — applies to evidence too;
+    * any piece of an ISO date (`_ISO_DATE_RE`), in a reply and in evidence alike
+      (evidence keeps valid dates apart: `extract_dates`);
     * a bare integer under `_EXEMPT_BELOW` with no decimal point, no `%`, no
       unit word right behind it and no currency symbol right before it.
     """
@@ -248,6 +260,138 @@ _HTML_TAG_RE = re.compile(
     r"</?[A-Za-z!](?:\"[^\"]*\"|'[^']*'|[^<>\"'])*(?:>|\Z)|&#?\w+;"
 )
 _LIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+
+
+# Nouns for parts of a file the agent just wrote ("a 12 tab workbook", "14
+# sections", "11 slides"): a count like that describes the structure of the
+# agent's own output and no source can contain it. Kept short on purpose: rows,
+# columns, pages, characters, words, lines and bytes are NOT here (rows, columns
+# and pages commonly describe source data, which must still be grounded; the size
+# words are measured by `draft_file` / `measure_file`), and neither is "panel", a
+# common subject word in climate work ("37 panels installed"). Only a count under
+# `_OUTPUT_STRUCTURE_MAX` is exempt: a deck of 120 slides is not a thing to wave
+# through.
+OUTPUT_STRUCTURE_NOUNS = ("tab", "section", "heading", "slide")
+_OUTPUT_STRUCTURE_MAX = 100
+_OUTPUT_STRUCTURE_AFTER_RE = re.compile(
+    rf"(?:[ \t]+|-)(?:{'|'.join(OUTPUT_STRUCTURE_NOUNS)})s?\b", re.IGNORECASE
+)
+_PLAIN_INTEGER_RE = re.compile(r"\d[\d,]*")
+
+
+def _is_output_structure_count(text: str, tok: _Tok) -> bool:
+    """A plain integer under `_OUTPUT_STRUCTURE_MAX` (no decimal, no `%`, no
+    currency) directly followed by an `OUTPUT_STRUCTURE_NOUNS` word."""
+    if not _PLAIN_INTEGER_RE.fullmatch(tok.raw):
+        return False
+    if int(tok.norm) >= _OUTPUT_STRUCTURE_MAX:
+        return False
+    i = tok.start - 1
+    if i >= 0 and text[i] in " \t":
+        i -= 1
+    if i >= 0 and text[i] in _CURRENCY_CHARS:
+        return False
+    return _OUTPUT_STRUCTURE_AFTER_RE.match(text, tok.end) is not None
+
+
+# ── what evidence can support, beyond the plain number pool ──────────────────
+# Two kinds of fact are kept OUT of the general pool because a bare match would
+# clear the wrong claim ("23 headings" measured must not clear an invented "23%"):
+#
+# * measured figures (`EvidenceSet.measured`): what the engine measured about a
+#   file the agent wrote. They back only a statement of length, size or count
+#   ("14,200 characters", "Rows: 12"), see `_is_measurement_claim`;
+# * dates (`EvidenceSet.dates`): `(year, month, day)` of valid ISO dates in the
+#   evidence. They back only a written-out date ("28 November 2025") and a year.
+class EvidenceSet(set):
+    """The plain evidence number set, plus the two restricted kinds above. A
+    `set` of normalized numbers first, so every caller that only needs the pool
+    (`in`, `|`, `<=`) is unaffected; `measured` and `dates` ride along."""
+
+    measured: frozenset
+    dates: frozenset
+
+    def __init__(self, numbers=(), *, measured=(), dates=()):
+        super().__init__(numbers)
+        self.measured = frozenset(measured)
+        self.dates = frozenset(dates)
+
+
+_MEASURE_NOUNS = (
+    r"characters?|chars?|bytes?|KB|MB|words?|lines?|rows?|columns?|headings?|tables?|sections?"
+)
+_MEASURE_AFTER_RE = re.compile(rf"(?:[ \t]+|-)(?:{_MEASURE_NOUNS})\b", re.IGNORECASE)
+_MEASURE_BEFORE_RE = re.compile(
+    rf"(?<![\w])(?:{_MEASURE_NOUNS})[ \t]*(?::|=|\bof\b|\bis\b)?[ \t]*$", re.IGNORECASE
+)
+
+
+def _is_measurement_claim(text: str, tok: _Tok) -> bool:
+    """An integer or decimal (no `%`, no currency) that states a length, size or
+    count: the measurement noun is the next word ("14,200 characters",
+    "14,200-character page") or the word right before it ("Characters: 14,200",
+    "length of ... " is covered by the next-word form)."""
+    if "%" in tok.raw:
+        return False
+    i = tok.start - 1
+    if i >= 0 and text[i] in " \t":
+        i -= 1
+    if i >= 0 and text[i] in _CURRENCY_CHARS:
+        return False
+    if _MEASURE_AFTER_RE.match(text, tok.end):
+        return True
+    return _MEASURE_BEFORE_RE.search(text[max(0, tok.start - 24) : tok.start]) is not None
+
+
+_MONTHS = {
+    name: n
+    for n, names in enumerate(
+        (
+            ("january", "jan"), ("february", "feb"), ("march", "mar"), ("april", "apr"),
+            ("may",), ("june", "jun"), ("july", "jul"), ("august", "aug"),
+            ("september", "sept", "sep"), ("october", "oct"), ("november", "nov"),
+            ("december", "dec"),
+        ),
+        start=1,
+    )
+    for name in names
+}
+_MONTH_ALT = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_DAY_THEN_MONTH_RE = re.compile(
+    rf"(?:st|nd|rd|th)?[ \t]+(?:of[ \t]+)?(?P<m>{_MONTH_ALT})\b", re.IGNORECASE
+)
+_MONTH_THEN_DAY_RE = re.compile(rf"\b(?P<m>{_MONTH_ALT})\.?[ \t]+$", re.IGNORECASE)
+
+
+def _is_date_claim_supported(text: str, tok: _Tok, dates: frozenset) -> bool:
+    """A plain integer (no `%`, unit, currency or decimal point) that a valid
+    evidence date backs: a four-digit year equal to that date's year, or a day
+    right next to that date's month name ("28 November", "November 28", "28th
+    November", "Nov. 28")."""
+    if not dates or not _PLAIN_INTEGER_RE.fullmatch(tok.raw) or "," in tok.raw:
+        return False
+    if _has_unit_or_currency(text, tok.start, tok.end):
+        return False
+    n = int(tok.norm)
+    if len(tok.raw) == 4:
+        return any(n == y for y, _m, _d in dates)
+    if not 1 <= n <= 31:
+        return False
+    months: set[int] = set()
+    after = _DAY_THEN_MONTH_RE.match(text, tok.end)
+    if after:
+        months.add(_MONTHS[after.group("m").lower()])
+    before = _MONTH_THEN_DAY_RE.search(text[max(0, tok.start - 12) : tok.start])
+    if before:
+        months.add(_MONTHS[before.group("m").lower()])
+    return any((m, n) == (dm, dd) for _y, dm, dd in dates for m in months)
+
+
+def _supported_by_facts(text: str, tok: _Tok, evidence) -> bool:
+    measured = getattr(evidence, "measured", None)
+    if measured and tok.norm in measured and _is_measurement_claim(text, tok):
+        return True
+    return _is_date_claim_supported(text, tok, getattr(evidence, "dates", frozenset()))
 
 
 def _blank(s: str) -> str:
@@ -429,6 +573,22 @@ _TOTALS_ROW_RE = re.compile(r"total|subtotal|sum|overall|all companies|portfolio
 # First line of a read of a document Tret itself wrote: never evidence.
 GENERATED_MARKER = "[tret:generated — written by Tret in this workspace; not evidence]"
 
+# What `draft_file`, `measure_file` and `convert_file` measure about a file. The
+# ENGINE-side tool computes the figures and hands them to the harness on
+# `RunContext.tool_meta["measured"]` (a list of numbers as text); the harness
+# stores them on the tool-result message's `meta[MEASURED_META_KEY]`. Grounding
+# reads ONLY that, on a successful result of one of `MEASURING_TOOLS`; the result
+# text (which also carries a human-readable `Tret measured:` line) is never
+# parsed, so nothing the model writes, in an argument, a file or a file name, or
+# that an error message echoes, can become a measured figure.
+MEASURED_LINE_PREFIX = "Tret measured: "
+MEASURED_META_KEY = "measured"
+# `convert_file` writes a file too (an Office copy of a draft): its size is a
+# measurement, and the copy is as much Tret's own writing as the draft was.
+MEASURING_TOOLS = frozenset({"draft_file", "measure_file", "convert_file"})
+# Tools whose success means the run wrote a file of its own.
+FILE_WRITING_TOOLS = frozenset({"draft_file", "convert_file"})
+
 _DRAFT_DOC_ID_RE = re.compile(r"document ([0-9a-fA-F]{8}-[0-9a-fA-F-]{27})")
 
 
@@ -495,47 +655,87 @@ def evidence_numbers(
     turn would let a fabrication launder itself across turns instead of
     across rewrites.
 
-    Documents the model wrote itself are not evidence either (M4): a
-    `draft_file` result, and a `read_document` of a document in
+    Documents the model wrote itself are not evidence either (M4): the
+    content of a `draft_file` call, and a `read_document` of a document in
     `exclude_document_ids` (the run's `source_kind="generated"` documents; the
     ids `draft_file` reported in this run are added automatically), would let an
-    invented figure launder itself through draft -> read.
+    invented figure launder itself through draft -> read. What the engine
+    MEASURED about such a file is evidence, though, for one kind of statement
+    only: the figures a successful `draft_file`, `measure_file` or `convert_file`
+    call hands over (`MEASURED_META_KEY`: bytes, characters, words, rows) go to
+    `EvidenceSet.measured`, which backs "this page is 14,200 characters" and
+    nothing else (`_is_measurement_claim`). Valid ISO dates in the evidence go to
+    `EvidenceSet.dates`, which backs a written-out date or its year, not a bare
+    "28%". The returned `EvidenceSet` is a `set` of the plain pool.
     """
     numbers: set[str] = set(extract_numbers(system or "", lenient=True))
+    measured: set[str] = set()
+    dates: set[tuple[int, int, int]] = set(extract_dates(system or ""))
     call_args = _call_arguments_by_id(messages)
     calls = _calls_by_id(messages)
     generated_ids = {str(d).lower() for d in (exclude_document_ids or ())}
     for msg in messages:
-        if msg.role == "tool" and calls.get(msg.tool_call_id, ("", {}))[0] == "draft_file":
+        if msg.role == "tool" and calls.get(msg.tool_call_id, ("", {}))[0] in ("draft_file", "convert_file"):
             generated_ids.update(i.lower() for i in _DRAFT_DOC_ID_RE.findall(msg.content or ""))
+
+    def add(text: str) -> None:
+        numbers.update(extract_numbers(text or "", lenient=True))
+        dates.update(extract_dates(text or ""))
 
     for msg in messages:
         meta = msg.meta or {}
         if msg.role == "tool":
             name, args = calls.get(msg.tool_call_id, ("", {}))
-            if name == "draft_file" or (msg.content or "").lstrip().startswith(GENERATED_MARKER):
+            if name in MEASURING_TOOLS:
+                # The engine's own measurement of a file (bytes, characters,
+                # words, rows), read from structured meta on a SUCCESS result
+                # only; never the result text, the file's content or the
+                # model's arguments. Deliberately NOT reduced by the call's
+                # argument numbers: a measured 4,120 that also happens to appear
+                # inside the drafted text is still a true measurement.
+                if not meta.get("error"):
+                    for value in meta.get(MEASURED_META_KEY) or ():
+                        measured |= extract_numbers(str(value), lenient=True)
+                continue
+            if (msg.content or "").lstrip().startswith(GENERATED_MARKER):
                 continue
             if name == "read_document" and str(args.get("document_id", "")).lower() in generated_ids:
                 continue
             result_numbers = extract_numbers(msg.content or "", lenient=True)
+            result_dates = extract_dates(msg.content or "")
             call_json = call_args.get(msg.tool_call_id)
             if call_json:
                 result_numbers -= extract_numbers(call_json, lenient=True)
+                result_dates -= extract_dates(call_json)
             numbers |= result_numbers
+            dates |= result_dates
         elif msg.role == "user":
             if meta.get(ENGINE_NUDGE_KEY) is not None or meta.get("budget_line"):
                 continue
-            numbers |= extract_numbers(msg.content or "", lenient=True)
+            add(msg.content or "")
         # assistant-role messages are never evidence — see docstring.
 
-    numbers |= extract_numbers(task_input.get("message") or "", lenient=True)
+    add(task_input.get("message") or "")
     for entry in task_input.get("_history") or []:
         if isinstance(entry, dict) and entry.get("role") == "user":
-            numbers |= extract_numbers(entry.get("content") or "", lenient=True)
+            add(entry.get("content") or "")
     for entry in retrieved or []:
-        numbers |= extract_numbers(str(entry.get("value", "")), lenient=True)
+        add(str(entry.get("value", "")))
 
-    return numbers
+    return EvidenceSet(numbers, measured=measured, dates=dates)
+
+
+def run_drafted_file(messages: list[Msg]) -> bool:
+    """True when a `draft_file` or `convert_file` call in this run succeeded: the
+    run wrote a file, so a count of that file's own tabs, sections or slides is
+    not a claim about any source (`OUTPUT_STRUCTURE_NOUNS`)."""
+    calls = _calls_by_id(messages)
+    return any(
+        m.role == "tool"
+        and calls.get(m.tool_call_id or "", ("", {}))[0] in FILE_WRITING_TOOLS
+        and not (m.meta or {}).get("error")
+        for m in messages
+    )
 
 
 def run_has_retrieval_evidence(messages: list[Msg], retrieved: list[dict] | None) -> bool:
@@ -624,12 +824,16 @@ def _context(reply: str, start: int, end: int) -> str:
     return snippet if len(snippet) <= 120 else snippet[:119] + "…"
 
 
-def scan_reply(reply: str, evidence: set[str]) -> dict:
+def scan_reply(reply: str, evidence: set[str], *, drafted_file: bool = False) -> dict:
     """The full number check on one reply: `{"details": [...],
     "skipped_code_blocks": int}`; `details` is what `unsupported_details`
-    returns. See `unsupported_numbers` for the rules."""
+    returns. See `unsupported_numbers` for the rules. `drafted_file` is true
+    when this run wrote a file (`draft_file` or `convert_file`), which is what lets a count of
+    its own tabs, sections or slides pass (`OUTPUT_STRUCTURE_NOUNS`)."""
     masked, html_spans, skipped = _mask_reply(reply or "")
     tokens = _scan_tokens(masked)
+    if drafted_file:
+        tokens = [t for t in tokens if not _is_output_structure_count(masked, t)]
     if not tokens:
         return {"details": [], "skipped_code_blocks": skipped}
 
@@ -660,7 +864,7 @@ def scan_reply(reply: str, evidence: set[str]) -> dict:
         key = (t.raw, t.norm)
         if key not in supported_cache:
             supported_cache[key] = _supported_by_evidence(t.raw, t.norm, evidence, evidence_decimals)
-        ok = supported_cache[key]
+        ok = supported_cache[key] or _supported_by_facts(masked, t, evidence)
         info.append((t, li, block, ok))
         if ok:
             val = _as_decimal(t.norm)
@@ -703,11 +907,11 @@ def scan_reply(reply: str, evidence: set[str]) -> dict:
     return {"details": details, "skipped_code_blocks": skipped}
 
 
-def unsupported_details(reply: str, evidence: set[str]) -> list[dict]:
+def unsupported_details(reply: str, evidence: set[str], *, drafted_file: bool = False) -> list[dict]:
     """`unsupported_numbers`, with where each figure sits: `[{value, where
     ("prose"|"table"|"list"|"html"), line (1-based), context (<=120 chars)}]`,
     same rules, same order, first occurrence of each value."""
-    return scan_reply(reply, evidence)["details"]
+    return scan_reply(reply, evidence, drafted_file=drafted_file)["details"]
 
 
 def skipped_code_blocks(reply: str) -> int:
@@ -716,7 +920,7 @@ def skipped_code_blocks(reply: str) -> int:
     return _mask_reply(reply or "")[2]
 
 
-def unsupported_numbers(reply: str, evidence: set[str]) -> list[str]:
+def unsupported_numbers(reply: str, evidence: set[str], *, drafted_file: bool = False) -> list[str]:
     """Numbers `reply` states that `evidence` does not support, by any of:
 
     (a) an exact normalized match (`58` against evidence `58`);
@@ -733,27 +937,38 @@ def unsupported_numbers(reply: str, evidence: set[str]) -> list[str]:
     text of html (tags, attributes, style and script are dropped); code
     fences (css, js, python, sh, sql) and inline code are skipped. A bare
     integer under 10 is exempt unless a unit or currency symbol sits next to
-    it ("3 yr", "$5" are checked; "3 datasets" is not).
+    it ("3 yr", "$5" are checked; "3 datasets" is not). When `drafted_file`, a
+    plain count under 100 of the output's own tabs, sections, headings or slides
+    ("12 tabs") is exempt as well (`OUTPUT_STRUCTURE_NOUNS`).
 
     Returned as they appeared in `reply`, deduplicated, in order of first
     appearance.
     """
-    return [d["value"] for d in unsupported_details(reply, evidence)]
+    return [d["value"] for d in unsupported_details(reply, evidence, drafted_file=drafted_file)]
 
 
-def grounding_nudge_message(unsupported: list[str]) -> str:
+def grounding_nudge_message(unsupported: list[str], *, can_measure_file: bool = False) -> str:
     """The message appended to the conversation when a reply cites numbers
     nothing in the run backs up — same shape as the other structural nudges
     in `engine/harness.py` (`NUDGE_EMPTY_REPLY`, `NUDGE_TERMINAL`): plain
     instruction text, with the evidence for *why* carried on `meta` instead
     of parsed back out of the wording (see `services/transcript.py`'s own
-    note on textual vs. structural markers).
+    note on textual vs. structural markers). `can_measure_file` adds the one
+    case where calling a tool again IS the right answer: a figure about a file
+    the model wrote, which `measure_file` can report exactly.
     """
+    measure = (
+        " The one exception: if a flagged figure describes a file you wrote in this "
+        "conversation (its length, size or row count), call `measure_file` and report the "
+        "measured value instead of saying it is not available."
+        if can_measure_file
+        else ""
+    )
     return (
         "Grounding check: these figures appear in none of the data retrieved in this run "
         f"and nowhere in the conversation: {', '.join(unsupported)}. The data already "
         "retrieved for this turn is already in the conversation above — do not call a tool "
-        "again to look for it. Rewrite your reply using only values already retrieved or "
+        "again to look for it." + measure + " Rewrite your reply using only values already retrieved or "
         "given by the user. For any value that was not retrieved, say plainly that it is "
         "not available, and file a data request if the task needs it. The rewrite must "
         "still answer the user's question in full, not just drop the unsupported figures."
