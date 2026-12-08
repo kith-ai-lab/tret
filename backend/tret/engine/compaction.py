@@ -110,6 +110,11 @@ PROTECTED_TOOLS = frozenset(
         # A working file the model keeps appending to: an elided result would
         # lose its document id and current size.
         "draft_file",
+        # Its figures are the only evidence for a drafted file's size; an elided
+        # result would leave a correct reply flagged.
+        "measure_file",
+        # The new file's document id and size are the only way to name it later.
+        "convert_file",
         # Creates a project Dataset the run keeps querying; an elided load result
         # loses its name and row count.
         "import_table",

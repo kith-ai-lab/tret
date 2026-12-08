@@ -39,7 +39,9 @@ Trust-doctrine notes:
 from __future__ import annotations
 
 import asyncio
+import csv
 import difflib
+import io
 import hashlib
 import inspect
 import json
@@ -60,7 +62,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.config import get_settings
 from tret.db.models import DataRequest, Dataset, DatasetRow, Document, DocumentChunk, Finding, Project, Run
-from tret.engine.grounding import GENERATED_MARKER
+from tret.engine.grounding import (
+    GENERATED_MARKER,
+    MEASURED_LINE_PREFIX,
+    MEASURED_META_KEY,
+    extract_numbers,
+)
 from tret.engine.events import RunEvent, get_event_bus
 from tret.engine.validation import validate_cited_values, validate_payload
 from tret.net import CLASS_RESEARCH, MODE_OFF, MODE_REPLAY, EgressDenied, effective_mode
@@ -92,6 +99,7 @@ from tret.services import page_check
 from tret.services import retrieval as retrieval_service
 from tret.services.emissions import energy_wh_field
 from tret.services import documents as documents_service
+from tret.services import export_office
 from tret.storage import document_bytes, document_local_path
 
 log = logging.getLogger("tret.tools")
@@ -234,6 +242,11 @@ class RunContext:
     # never satisfy it. The grounding check reads this list to tell a reply
     # figure that rests on an unvetted calculation from an unsupported one.
     unvetted_values: list = field(default_factory=list)
+    # Structured data a tool hands the harness for the tool-result message's
+    # `meta` (the harness clears it before each call and copies it onto a
+    # SUCCESSFUL result). Only the engine-side tool code writes here; today
+    # `{"measured": [...]}` from draft_file / measure_file / convert_file.
+    tool_meta: dict = field(default_factory=dict)
     # ids (str) of the AnalysisRun rows this run created, in order.
     analysis_run_ids: list = field(default_factory=list)
 
@@ -2339,6 +2352,14 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
         raise ToolError(f"Bad file name: {e}") from e
     if "%" in safe_name or "#" in safe_name:
         raise ToolError("Bad file name: it must not contain % or #")
+    from tret.services import working_files
+
+    if safe_name.rsplit(".", 1)[-1].lower() in working_files.BINARY_DRAFT_EXTENSIONS and "." in safe_name:
+        raise ToolError(
+            "draft_file writes text, so it cannot make a Word, PowerPoint, Excel or PDF file. "
+            "Draft Markdown (.md, for Word or PowerPoint) or CSV (.csv, for Excel) and then "
+            "call convert_file."
+        )
     from tret.services.blobs import delete_blob_unless_referenced
     from tret.services.documents import extract_bounded, ingest_document
     from tret.storage import document_key, get_store
@@ -2372,6 +2393,11 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
     store = get_store(settings)
     previous = b""
     if existing is not None and mode == "append":
+        if existing.content_type in working_files.OFFICE_CONTENT_TYPES:
+            raise ToolError(
+                f"{safe_name} is a finished Office file; text cannot be appended to it. "
+                "Change the Markdown or CSV it was made from and call convert_file again."
+            )
         try:
             previous = await document_bytes(existing, settings)
         except FileNotFoundError:
@@ -2458,11 +2484,337 @@ async def draft_file(ctx: RunContext, name: str, content: str, mode: str = "crea
     else:
         verb = "Appended to working file" if existing is not None else "Created working file"
         kept = ""
+    # The engine's own count: the number check accepts a reply's "14,200
+    # characters" against these figures (passed as structured meta, see
+    # `_measured_line`), never against anything parsed out of this text.
+    total_chars = len(data.decode("utf-8", errors="replace"))
     return (
         f"{verb} {safe_name} — document {doc.id}, now {len(data)} bytes "
         f"(+{len(addition)}), sha256 {sha[:12]}.{kept} Add more with draft_file(mode=\"append\"), or "
         f"save it with propose_connected_write(document_id=\"{doc.id}\", target=...). Saving "
-        "records the file's hash, so finish appending before you propose it."
+        "records the file's hash, so finish appending before you propose it.\n"
+        + _measured_line(
+            ctx,
+            f"the file is now {_bytes_text(len(data))} and {total_chars} "
+            f"characters; this call added {len(addition)} bytes and {len(content)} characters.",
+        )
+    )
+
+
+def _quoted_arg(value: object) -> str:
+    """A model-supplied argument for an error message: shortened and escaped
+    (`repr`), so it can never put a newline, and so a new line of its own, into
+    a tool result."""
+    return repr(str(value)[:40])
+
+
+def _bytes_text(n: int) -> str:
+    """`n bytes`, and from 1,000 bytes up also as KB (and MB from 100 KB), by 1000
+    and by 1024, to one decimal and rounded, so a reply's "15 KB" or "14.6 KB"
+    rests on a measurement."""
+    if n < 1000:
+        return f"{n} bytes"
+    parts = [f"{n / 1000:.1f} or {n / 1024:.1f} KB, about {round(n / 1000)} or {round(n / 1024)} KB"]
+    if n >= 100_000:
+        parts.append(f"{n / 10**6:.1f} or {n / 2**20:.1f} MB, about {round(n / 10**6)} or {round(n / 2**20)} MB")
+    return f"{n} bytes ({'; '.join(parts)})"
+
+
+async def _working_file_in_scope(ctx: RunContext, document_id: str) -> Document:
+    """The working file `measure_file` / `convert_file` was asked about: a valid
+    id, in this project, in the document scope `read_document` applies
+    (attached-only runs, subagents), written by `draft_file` or `convert_file`.
+    Error text never echoes the raw argument."""
+    try:
+        doc_id = uuid.UUID(str(document_id))
+    except ValueError:
+        raise ToolError(f"{_quoted_arg(document_id)} is not a valid document id") from None
+    target_ids, project_wide = await _document_scope(ctx)
+    if doc_id not in target_ids:
+        raise ToolError(
+            "Working file not found in this workspace" if project_wide else "Document is not attached to this run"
+        )
+    doc = await ctx.db.get(Document, doc_id)
+    if doc is None or doc.project_id != ctx.project_id:
+        raise ToolError("Working file not found in this workspace")
+    return doc
+
+
+def _measured_line(ctx: RunContext, figures: str) -> str:
+    """The `Tret measured:` line of a result, and the same figures as structured
+    data for the number check (`RunContext.tool_meta`). Called only with text the
+    engine built from counts, never with model-supplied text."""
+    ctx.tool_meta[MEASURED_META_KEY] = sorted(extract_numbers(figures, lenient=True))
+    return f"{MEASURED_LINE_PREFIX}{figures}"
+
+
+def _measure_html(text: str) -> list[str]:
+    """Visible-text length and structural counts of an HTML file, from the same
+    linear tokenizer the reply check and document extraction use."""
+    from tret.engine.html_scan import SKIP_TAGS, START, TEXT, END, tokenize
+
+    pieces: list[str] = []
+    headings = tables = sections = 0
+    skip: str | None = None
+    depth = 0
+    for kind, value, _line, _attrs in tokenize(text):
+        if kind == TEXT:
+            if not skip and value.strip():
+                pieces.append(re.sub(r"\s+", " ", value).strip())
+        elif kind == START:
+            if skip:
+                depth += value == skip
+                continue
+            if value in SKIP_TAGS:
+                skip, depth = value, 1
+            elif len(value) == 2 and value[0] == "h" and value[1] in "123456":
+                headings += 1
+            elif value == "table":
+                tables += 1
+            elif value == "section":
+                sections += 1
+        elif kind == END and skip and value == skip:
+            depth -= 1
+            if depth <= 0:
+                skip, depth = None, 0
+    return [
+        f"visible text: {len(' '.join(pieces))} characters",
+        f"{headings} headings",
+        f"{tables} tables",
+        f"{sections} section elements",
+    ]
+
+
+def _measure_csv(text: str) -> list[str]:
+    rows = columns = 0
+    try:
+        for row in csv.reader(io.StringIO(text, newline="")):
+            if row:
+                if not rows:
+                    columns = len(row)
+                rows += 1
+    except csv.Error:
+        return ["rows and columns not counted: the CSV could not be parsed"]
+    if not rows:
+        return []
+    return [f"{rows - 1} data rows plus a header row, {columns} columns"]
+
+
+_MD_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]")
+
+
+def _measure_markdown(text: str) -> list[str]:
+    headings = 0
+    fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and _MD_HEADING_RE.match(line):
+            headings += 1
+    return [f"{headings} headings"]
+
+
+@builtin(
+    "measure_file",
+    "Measure a working file you drafted with draft_file: its characters, words, lines and bytes "
+    "(and rows, columns, headings or visible text for a CSV, HTML or Markdown file). Use it to "
+    "report the length or size of a file you drafted; never estimate a character count.",
+    {
+        "type": "object",
+        "required": ["document_id"],
+        "properties": {
+            "document_id": {
+                "type": "string",
+                "description": "The document id draft_file returned for the working file",
+            },
+        },
+    },
+)
+async def measure_file(ctx: RunContext, document_id: str) -> str:
+    doc = await _working_file_in_scope(ctx, document_id)
+    if doc.source_kind != DRAFT_FILE_SOURCE_KIND:
+        raise ToolError(
+            "measure_file only measures working files written with draft_file; "
+            "read any other document with read_document."
+        )
+    if doc.byte_size and doc.byte_size > CONNECTED_WRITE_DOCUMENT_MAX_BYTES:
+        raise ToolError("The working file is too large to measure")
+    try:
+        data = await document_bytes(doc, get_settings())
+    except FileNotFoundError:
+        raise ToolError(f"The working file {doc.filename} could not be read back") from None
+    figures = [_bytes_text(len(data))]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None  # not text: bytes only
+    if text is not None:
+        figures = [
+            f"{len(text)} characters",
+            f"{len(text.split())} words",
+            f"{len(text.splitlines())} lines",
+            *figures,
+        ]
+        ext = doc.filename.rsplit(".", 1)[-1].lower() if "." in doc.filename else ""
+        if ext == "csv":
+            figures += _measure_csv(text)
+        elif ext in ("html", "htm"):
+            figures += _measure_html(text)
+        elif ext in ("md", "markdown"):
+            figures += _measure_markdown(text)
+    return (
+        f"Measured {doc.filename} (document {doc.id}).\n"
+        + _measured_line(ctx, f"{', '.join(figures)}.")
+    )
+
+
+@builtin(
+    "convert_file",
+    "Make a Word, PowerPoint or Excel file from a working file you drafted with draft_file. "
+    "Word (docx) and PowerPoint (pptx) are made from a Markdown file (.md or .txt); Excel (xlsx) "
+    "from a CSV file (.csv, header row first). In a PowerPoint, every heading of level 1 or 2 "
+    "starts a new slide, bullets and tables become slide content, and a long section continues "
+    "on a following slide; a leading # heading is the deck title. In a Word file the headings, "
+    "lists, tables and paragraphs keep their structure. In an Excel file numbers become numbers "
+    "and everything else stays text (formulas are never created). The result is a new working "
+    "file with its own document id, shown to the member under your reply with a Download button. "
+    "Draft the text first; never try to build an Office file in run_analysis.",
+    {
+        "type": "object",
+        "required": ["document_id", "format"],
+        "properties": {
+            "document_id": {
+                "type": "string",
+                "description": "The document id draft_file returned for the Markdown or CSV file",
+            },
+            "format": {"type": "string", "enum": ["docx", "pptx", "xlsx"]},
+        },
+    },
+)
+async def convert_file(ctx: RunContext, document_id: str, format: str) -> str:
+    from tret.services import working_files
+    from tret.services.documents import ingest_document
+    from tret.storage import document_key, get_store
+
+    if format not in working_files.OFFICE_FORMATS:
+        raise ToolError("format must be one of docx, pptx or xlsx")
+    src = await _working_file_in_scope(ctx, document_id)
+    if src.source_kind != DRAFT_FILE_SOURCE_KIND:
+        raise ToolError(
+            "convert_file only converts working files written with draft_file; "
+            "read any other document with read_document."
+        )
+    ext = src.filename.rsplit(".", 1)[-1].lower() if "." in src.filename else ""
+    supported = (
+        "Word and PowerPoint files are made from a Markdown file; Excel files from a CSV file. "
+        "Draft the content with draft_file first."
+    )
+    if ext in ("html", "htm"):
+        raise ToolError(f"An HTML file cannot be converted to an Office file. {supported}")
+    if format in ("docx", "pptx") and ext not in working_files.MARKDOWN_EXTENSIONS:
+        raise ToolError(f"{src.filename} cannot be made into a .{format} file. {supported}")
+    if format == "xlsx" and ext not in working_files.CSV_EXTENSIONS:
+        raise ToolError(f"{src.filename} cannot be made into a .{format} file. {supported}")
+    settings = get_settings()
+    if (src.byte_size or 0) > working_files.CONVERT_MAX_SOURCE_BYTES:
+        raise ToolError(
+            f"{src.filename} is {src.byte_size} bytes; convert_file takes a source of at most "
+            f"{working_files.CONVERT_MAX_SOURCE_BYTES} bytes (1 MiB). Split it into smaller files."
+        )
+    try:
+        raw = await document_bytes(src, settings)
+        text = raw.decode("utf-8")
+    except FileNotFoundError:
+        raise ToolError(f"The working file {src.filename} could not be read back") from None
+    except UnicodeDecodeError:
+        raise ToolError(f"{src.filename} is not a text file, so it cannot be converted") from None
+    stem = src.filename.rsplit(".", 1)[0] if "." in src.filename else src.filename
+    title = stem.replace("-", " ").replace("_", " ").strip().title() or "Document"
+    try:
+        # CPU-bound rendering: off the event loop, like the deliverable exports.
+        if format == "docx":
+            data = await asyncio.to_thread(working_files.markdown_to_docx, text, title)
+        elif format == "pptx":
+            data = await asyncio.to_thread(working_files.markdown_to_pptx, text, title)
+        else:
+            data = await asyncio.to_thread(working_files.csv_to_xlsx, text, title)
+    except working_files.ConversionError as e:
+        raise ToolError(str(e)) from e
+    except export_office.RendererUnavailable as e:
+        raise ToolError(str(e)) from e
+    if len(data) > CONNECTED_WRITE_DOCUMENT_MAX_BYTES:
+        raise ToolError(
+            f"The {format} file would be {len(data)} bytes, over the "
+            f"{CONNECTED_WRITE_DOCUMENT_MAX_BYTES} byte limit."
+        )
+
+    out_name = f"{stem}.{format}"
+    content_type = working_files.OFFICE_FORMATS[format]
+    scope = str(ctx.conversation_id or ctx.run_id)
+    rows = (
+        await ctx.db.execute(
+            select(Document)
+            .where(
+                Document.project_id == ctx.project_id,
+                Document.source_kind == DRAFT_FILE_SOURCE_KIND,
+                Document.filename == out_name,
+                Document.meta["scope"].as_string() == scope,
+            )
+            .order_by(Document.created_at.desc(), Document.id)
+        )
+    ).scalars().all()
+    scope_rows = [d for d in rows if (d.meta or {}).get("scope") == scope]
+    existing = next((d for d in scope_rows if not (d.meta or {}).get("superseded_by")), None)
+    next_version = max((int((d.meta or {}).get("draft_version") or 1) for d in scope_rows), default=0) + 1
+
+    sha = hashlib.sha256(data).hexdigest()
+    key = document_key(sha, out_name)
+    store = get_store(settings)
+    created = await store.put(key, data, content_type=content_type, exclusive=True)
+    try:
+        storage_path = await store.local_path(key)
+    except BaseException:
+        if created:
+            await store.delete(key)
+        raise
+    run = await ctx.db.get(Run, ctx.run_id)
+    doc = await ingest_document(
+        project_id=ctx.project_id,
+        filename=out_name,
+        content_type=content_type,
+        storage_path=storage_path,
+        storage_key=key,
+        sha256=sha,
+        byte_size=len(data),
+        data=data,
+        uploaded_by=run.created_by if run is not None else None,
+        source_kind=DRAFT_FILE_SOURCE_KIND,
+        meta_extra={
+            "draft_file": True,
+            "scope": scope,
+            "conversation_id": str(ctx.conversation_id) if ctx.conversation_id else None,
+            "run_id": str(ctx.run_id),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "parts": 1,
+            "draft_version": next_version,
+            "converted_from": str(src.id),
+            "converted_format": format,
+        },
+    )
+    ctx.db.add(doc)
+    await ctx.db.flush()
+    kept = ""
+    if existing is not None:
+        existing.meta = {**(existing.meta or {}), "superseded_by": str(doc.id)}
+        await ctx.db.flush()
+        kept = f" It replaces the earlier {out_name}, kept as document {existing.id}."
+    if doc.id not in ctx.document_ids:
+        ctx.document_ids.append(doc.id)
+    return (
+        f"Made {out_name} from {src.filename} — document {doc.id}, {len(data)} bytes, "
+        f"sha256 {sha[:12]}.{kept} The member sees it under your reply with a Download button; "
+        "it is a finished file, so do not draft it again.\n"
+        + _measured_line(ctx, f"the {format} file is {_bytes_text(len(data))}.")
     )
 
 

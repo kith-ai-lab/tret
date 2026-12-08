@@ -165,7 +165,10 @@ as a new version each time; nothing is overwritten. A short file can be a fenced
 in your reply. Anything longer than about 1,500 words, or with several sections, is \
 NEVER written into the reply: build it with draft_file — create it with the first \
 section, then append one section per call — and keep the reply to a short summary of \
-what the file holds. The member sees each drafted file under your reply, with Preview, \
+what the file holds. To state the length or size of a file you drafted, use the figures \
+draft_file reports or call measure_file; never estimate a character count. For a Word, PowerPoint or Excel file, draft Markdown \
+or CSV with draft_file, then call convert_file; do not try to build Office files in \
+run_analysis. The member sees each drafted file under your reply, with Preview, \
 Save and Edit; you do not need to propose a separate save for it. When the sections \
 need separate research (several companies, sites or sources), first gather the facts \
 for each part with delegate_parallel (one helper per independent part; helpers return \
@@ -180,7 +183,7 @@ and fonts from any colour or brand file there rather than inventing a palette.""
 COHORT_GUIDANCE_NO_ANALYSIS = COHORT_GUIDANCE.replace(
     "or a calculation you run yourself with run_analysis (your own method: its inputs, steps and code are saved with the file)",
     "or a simple calculation you show step by step in the reply",
-)
+).replace("; do not try to build Office files in run_analysis.", ".")
 
 # Cohort-only variants of the shared preamble rules that point at datasets: the
 # cohort has no dataset or method tools, so these must not send the model there.

@@ -138,8 +138,10 @@ from tret.services.transcript import (
 )
 from tret.engine.degenerate import DegenerateDetector, strip_degenerate_tail
 from tret.engine.grounding import (
+    MEASURED_META_KEY,
     evidence_numbers,
     grounding_nudge_message,
+    run_drafted_file,
     run_has_retrieval_evidence,
     skipped_code_blocks,
     unsupported_details,
@@ -426,6 +428,7 @@ def _unvetted_figures(
     retrieved: list[dict],
     unsupported_all: list[str],
     exclude_document_ids: set[str] | None = None,
+    drafted_file: bool = False,
 ) -> list[str]:
     """Reply figures supported ONLY by `run_analysis` results: unsupported when
     those results are removed from the evidence, but supported with them.
@@ -442,6 +445,7 @@ def _unvetted_figures(
             retrieved=retrieved,
             exclude_document_ids=exclude_document_ids,
         ),
+        drafted_file=drafted_file,
     )
     still_unsupported = set(unsupported_all)
     return [n for n in unsupported_without if n not in still_unsupported]
@@ -3221,7 +3225,8 @@ class HarnessEngine:
                             retrieved=ctx.retrieved_values,
                             exclude_document_ids=generated_ids,
                         )
-                        unsupported = unsupported_numbers(final_text, evidence)
+                        drafted_file = run_drafted_file(messages)
+                        unsupported = unsupported_numbers(final_text, evidence, drafted_file=drafted_file)
                         if unsupported:
                             if grounding_first_unsupported is None:
                                 grounding_first_unsupported = unsupported
@@ -3243,7 +3248,12 @@ class HarnessEngine:
                                 messages.append(
                                     Msg(
                                         role="user",
-                                        content=grounding_nudge_message(unsupported),
+                                        content=grounding_nudge_message(
+                                            unsupported,
+                                            can_measure_file=any(
+                                                s.name == "measure_file" for s in tool_specs
+                                            ),
+                                        ),
                                         meta={
                                             ENGINE_NUDGE_KEY: NUDGE_GROUNDING,
                                             "unsupported": unsupported,
@@ -3261,7 +3271,9 @@ class HarnessEngine:
                             "attempts": grounding_failures,
                             "unsupported": unsupported,
                             "unsupported_detail": (
-                                unsupported_details(final_text, evidence) if unsupported else []
+                                unsupported_details(final_text, evidence, drafted_file=drafted_file)
+                                if unsupported
+                                else []
                             ),
                             # Figures supported only by an unvetted `run_analysis`
                             # result: not wrong, but not vetted either.
@@ -3273,6 +3285,7 @@ class HarnessEngine:
                                 retrieved=ctx.retrieved_values,
                                 unsupported_all=unsupported,
                                 exclude_document_ids=generated_ids,
+                                drafted_file=drafted_file,
                             ),
                             "first_unsupported": grounding_first_unsupported or [],
                             "skipped_code_blocks": skipped_code_blocks(final_text),
@@ -3400,6 +3413,7 @@ class HarnessEngine:
                     # the half-parsed call would just fail validation; say why.
                     result_text, is_error = _truncated_tool_call_error(tc.name, call_max_tokens), True
                 else:
+                    ctx.tool_meta = {}
                     result_text, is_error = await execute_tool(ctx, spec, tc.arguments)
 
                 if is_error and ctx.terminal_tool and tc.name == ctx.terminal_tool:
@@ -3476,6 +3490,10 @@ class HarnessEngine:
                 # switch could elide the very document read from one turn earlier
                 # and hand the new model nothing but a marker for it.
                 meta = {"error": is_error, "iteration": iteration}
+                if not is_error and ctx.tool_meta.get(MEASURED_META_KEY):
+                    # Figures the engine itself measured (grounding.py reads only this).
+                    meta[MEASURED_META_KEY] = list(ctx.tool_meta[MEASURED_META_KEY])
+                ctx.tool_meta = {}
                 if repeated:
                     meta[REPEATED_CALL_KEY] = repeated
                 messages.append(

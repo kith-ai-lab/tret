@@ -408,9 +408,12 @@ def render_docx(
     accent: str | None = None,
     subtitle: str | None = None,
     now: datetime | None = None,
+    provenance: bool = True,
 ) -> bytes:
     """The Word export. `report` adds a cover page, accent colour and a running
-    header; `plain` is the same structure in black with page numbers only."""
+    header; `plain` is the same structure in black with page numbers only.
+    `provenance=False` leaves out the provenance appendix, for a working file
+    that is not a deliverable and has no approved sections behind it."""
     theme = validate_theme(theme)
     accent = validate_accent(accent)
     try:
@@ -422,13 +425,14 @@ def render_docx(
     doc_title, body, _ = _split_title(blocks, title)
     if not look.report:
         body = blocks  # plain: the title stays in the body as a Heading 1
-    prov = _provenance_blocks(sections, doctrine_sha)
+    prov = _provenance_blocks(sections, doctrine_sha) if provenance else []
 
     doc = _docx_new(look, doc_title, subtitle, now)
     if look.report:
         _docx_cover(doc, look, doc_title, subtitle, _now_date(now))
     _docx_blocks(doc, body, look)
-    _docx_blocks(doc, prov, look, small=True, page_break_first=True)
+    if prov:
+        _docx_blocks(doc, prov, look, small=True, page_break_first=True)
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
@@ -1134,9 +1138,11 @@ def render_pptx(
     accent: str | None = None,
     subtitle: str | None = None,
     now: datetime | None = None,
+    provenance: bool = True,
 ) -> bytes:
     """The PowerPoint export (16:9). Each level-1/2 heading starts a slide;
-    long sections continue on "(cont.)" slides, tables get their own slide."""
+    long sections continue on "(cont.)" slides, tables get their own slide.
+    `provenance=False` leaves out the Provenance slides (a working file)."""
     theme = validate_theme(theme)
     accent = validate_accent(accent)
     try:
@@ -1146,13 +1152,16 @@ def render_pptx(
     look = _Look.build(theme, accent)
     blocks = parse_html(html_body)
     doc_title, body, _ = _split_title(blocks, title)
-    prov = _provenance_blocks(sections, doctrine_sha)
+    prov = _provenance_blocks(sections, doctrine_sha) if provenance else []
 
     deck = _plan_slides(body, "Overview")
     prov_deck = _Deck()
     prov_deck.heading = "Provenance"
     # Provenance paragraphs/table: the heading block itself is "Provenance".
-    _plan_slides([b for b in prov if not (b.kind == "heading")], "Provenance", paginate_tables=True, deck=prov_deck)
+    if prov:
+        _plan_slides(
+            [b for b in prov if not (b.kind == "heading")], "Provenance", paginate_tables=True, deck=prov_deck
+        )
     slides = deck.slides + prov_deck.slides
     return _pptx_build(slides, look, doc_title, subtitle, _now_date(now))
 

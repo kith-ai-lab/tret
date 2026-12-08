@@ -28,6 +28,7 @@ from tret.api.workspace import WorkspaceContext, current_project, current_worksp
 from tret.config import get_settings
 from tret.db.engine import get_db
 from tret.db.models import Dataset, DatasetRow, Document, Project, User
+from tret.services import working_files
 from tret.services.connections import (
     GDRIVE,
     M365,
@@ -722,9 +723,13 @@ async def get_document_content(
     except FileNotFoundError:
         raise HTTPException(404, "Document not found") from None
     ext = d.filename.rpartition(".")[2].lower() if "." in d.filename else ""
+    # An Office file the engine made (`convert_file`) keeps its own type: its
+    # content type contains "xml" ("openxmlformats"), which is not active content.
+    office = d.content_type in working_files.OFFICE_CONTENT_TYPES
     media_type = (
         "text/plain; charset=utf-8"
-        if ext in _ACTIVE_CONTENT_EXTENSIONS or any(t in (d.content_type or "") for t in ("html", "xml", "svg"))
+        if not office
+        and (ext in _ACTIVE_CONTENT_EXTENSIONS or any(t in (d.content_type or "") for t in ("html", "xml", "svg")))
         else (d.content_type or DEFAULT_CONTENT_TYPE)
     )
     return Response(

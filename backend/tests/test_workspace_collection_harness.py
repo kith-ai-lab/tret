@@ -298,3 +298,24 @@ async def test_an_edited_loop_config_is_kept(db, monkeypatch):
     assert existing.loop_config == edited
     assert existing.model_policy["objective"] == "eco"  # the other upgrade still applied
     assert "min_cost_tier" not in existing.model_policy
+
+
+async def test_existing_chat_assistants_gain_measure_file(db, monkeypatch):
+    ws = await _workspace(db)
+    old = Harness(
+        workspace_id=ws.id,
+        name="Chat Assistant",
+        task_profile="chat",
+        model_policy={"mode": "auto"},
+        tool_names=["read_document", "draft_file"],
+    )
+    db.add(old)
+    await db.flush()
+    await seed_chat_harness(db, ws.id)
+    await db.flush()
+    assert "measure_file" in old.tool_names and old.tool_names.count("draft_file") == 1
+    fresh = await _workspace(db)
+    await seed_chat_harness(db, fresh.id)
+    await db.flush()
+    seeded = await chat_harness_for_workspace(db, fresh.id)
+    assert "measure_file" in seeded.tool_names

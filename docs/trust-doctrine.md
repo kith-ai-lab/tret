@@ -58,7 +58,23 @@ may support: numbers from unrelated sections of a long reply do not vouch for ea
 None of these chain: an arithmetic result cannot itself support a further
 arithmetic claim, so a run cannot bootstrap a tower of "derived" figures from
 one retrieved seed. An ISO-format date (`2026-09-11`) is not a claimed figure
-either — it is a timestamp, not three cited numbers.
+either — it is a timestamp, not three cited numbers. In a source, a valid ISO
+date (real month and day) supports a written-out date, "11 September 2026", and
+its year, and nothing else: it never clears a bare "11%". Something merely
+shaped like a date (`1234-56-78`) counts for nothing.
+
+Facts about the agent's own output are handled the same way, narrowly. What
+`draft_file`, `measure_file` and `convert_file` measure about a file (bytes, also
+as KB; characters, words, lines, CSV rows and columns, HTML headings and visible
+text) is passed by the engine as data, not read back out of the result text, and
+only a successful call counts. Those figures back a statement of length, size or
+count ("14,200 characters", "Rows: 12") and nothing else: a measured "23
+headings" does not clear "23%". The file's content and name are never evidence.
+Once a run has drafted or converted a file, a plain count under 100 of its own
+tabs, sections, headings or slides ("12 tabs") is exempt, because no source can
+contain it. "Panels", rows, columns, pages, characters, words, lines and bytes
+are not exempt: they either have a measured value to match or describe source
+data.
 
 Code is not prose. Fenced css, js/ts, python, shell and sql blocks and inline
 `code` spans are skipped (a stylesheet's `padding: 5%` is not a cited figure);

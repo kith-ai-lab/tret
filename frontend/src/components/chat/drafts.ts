@@ -38,6 +38,19 @@ export function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+/** Word, PowerPoint and Excel files the engine made from a draft: bytes, never text. */
+const OFFICE_KINDS: Record<string, string> = {
+  docx: 'Word document',
+  pptx: 'PowerPoint deck',
+  xlsx: 'Excel workbook',
+}
+
+/** "Word document" etc. for a binary Office file name, or null for any other file. */
+export function officeKindLabel(filename: string): string | null {
+  const ext = /\.([A-Za-z0-9]+)$/.exec(filename)?.[1]?.toLowerCase() ?? ''
+  return OFFICE_KINDS[ext] ?? null
+}
+
 export type DraftKind = 'html' | 'markdown' | 'text'
 
 export function draftKind(filename: string): DraftKind {

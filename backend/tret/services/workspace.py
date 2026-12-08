@@ -330,6 +330,8 @@ async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
         # admin who removes them keeps them off; the other cohort tools stay as-is.
         wanted = [
             "draft_file",
+            "measure_file",
+            "convert_file",
             *(
                 n
                 for n in cohort_tool_names(ws_for_tools.settings if ws_for_tools else None)
@@ -434,6 +436,8 @@ async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
             "list_prior_findings",
             "file_data_request",
             "draft_file",
+            "measure_file",
+            "convert_file",
             *cohort_tool_names(new_ws.settings if new_ws is not None else None),
         ],
         loop_config=dict(CHAT_HARNESS_LOOP_CONFIG),

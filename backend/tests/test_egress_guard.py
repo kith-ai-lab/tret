@@ -76,6 +76,12 @@ async def test_a_hostname_resolving_to_loopback_is_refused(resolves):
         "::1",
         "fe80::1",
         "::ffff:127.0.0.1",  # IPv4-mapped loopback
+        "fc00::1",  # IPv6 unique local
+        "fdaa::3",  # Fly private network (6PN)
+        "64:ff9b::7f00:1",  # NAT64 wrapping 127.0.0.1
+        "64:ff9b::a9fe:a9fe",  # NAT64 wrapping 169.254.169.254
+        "2002:0a00:0001::1",  # 6to4 wrapping 10.0.0.1
+        "2001:0:4136:e378:8000:63bf:f5ff:fffe",  # Teredo, client 10.0.0.1
         "0.0.0.0",
     ],
 )

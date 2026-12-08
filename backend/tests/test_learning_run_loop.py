@@ -302,6 +302,19 @@ async def test_default_repair_attempts_still_nudges_and_measures_overhead(world)
     assert overhead["repair_input_tokens"] > 0 and overhead["repair_output_tokens"] > 0
 
 
+async def test_the_nudge_offers_measure_file_only_when_the_run_has_it(world):
+    turns = [
+        FABRICATED,
+        ScriptedTurn(text="the retrieved record shows score 58 from vintage 2021"),
+        ScriptedTurn(text="I could not find a score."),
+    ]
+    _, provider = await _freeform(world, turns, tool_names=["lookup_dataset", "measure_file"])
+    nudge = lambda p: next(m.content for m in p.calls[2].messages if "Grounding check" in (m.content or ""))  # noqa: E731
+    assert "`measure_file`" in nudge(provider)
+    _, provider = await _freeform(world, turns)
+    assert "measure_file" not in nudge(provider)
+
+
 async def test_max_subagents_zero_withholds_the_delegation_tools(world):
     await _set_guardrails(world, max_subagents=0)
     result, provider = await _freeform(
