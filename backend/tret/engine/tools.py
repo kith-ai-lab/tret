@@ -65,6 +65,7 @@ from tret.db.models import DataRequest, Dataset, DatasetRow, Document, DocumentC
 from tret.engine.calculator import CalcError, evaluate as evaluate_expression
 from tret.engine.grounding import (
     CALCULATED_META_KEY,
+    DOCUMENT_META_KEY,
     GENERATED_MARKER,
     MEASURED_LINE_PREFIX,
     MEASURED_META_KEY,
@@ -376,10 +377,16 @@ async def _uploaded_item_ids(ctx: RunContext, *, accepted: bool | None = None) -
 
 async def _uploaded_item_id_sets(ctx: RunContext) -> tuple[set[str], set[str]]:
     """`(every uploaded item id, the accepted-as-source subset)`, from one query."""
-    rows = await ctx.db.execute(
+    return await uploaded_item_id_sets_for(ctx.db, ctx.workspace_id)
+
+
+async def uploaded_item_id_sets_for(db, workspace_id) -> tuple[set[str], set[str]]:
+    """`_uploaded_item_id_sets` without a `RunContext`: the number check's loader of
+    earlier turns' results (`engine/earlier_evidence.py`) asks the same question."""
+    rows = await db.execute(
         select(Finding.payload)
         .join(Project, Project.id == Finding.project_id)
-        .where(Project.workspace_id == ctx.workspace_id, Finding.schema_slug == "connected_write")
+        .where(Project.workspace_id == workspace_id, Finding.schema_slug == "connected_write")
     )
     uploaded: set[str] = set()
     accepted_ids: set[str] = set()
@@ -404,9 +411,19 @@ async def _written_by_tret(ctx: RunContext, doc: Document) -> bool:
         return True
     if doc.source_kind != CONNECTED_SOURCE_KIND:
         return False
+    uploaded, accepted_ids = await _uploaded_item_id_sets(ctx)  # one query per call
+    return doc_written_by_tret(doc, uploaded, accepted_ids)
+
+
+def doc_written_by_tret(doc: Document, uploaded: set[str], accepted_ids: set[str]) -> bool:
+    """`_written_by_tret` with the workspace's uploaded / accepted item ids already
+    in hand (`uploaded_item_id_sets_for`)."""
+    if doc.source_kind == DRAFT_FILE_SOURCE_KIND:
+        return True
+    if doc.source_kind != CONNECTED_SOURCE_KIND:
+        return False
     meta = doc.meta or {}
     item_id = str(meta["item_id"]) if meta.get("item_id") else None
-    uploaded, accepted_ids = await _uploaded_item_id_sets(ctx)  # one query per call
     if item_id and item_id in accepted_ids:
         return False
     segments = [p.strip().lower() for p in str(meta.get("path") or "").replace("\\", "/").split("/")]
@@ -595,6 +612,7 @@ async def read_document(
     doc = await ctx.db.get(Document, doc_id)
     if doc is None:
         raise ToolError("Document not found")
+    ctx.tool_meta[DOCUMENT_META_KEY] = str(doc.id)
     # R03/R05: say why there is no text (failed parse, empty result, a type that
     # cannot be read) rather than returning "chars 0-0 of 0" or a vague refusal.
     problem = documents_service.extraction_problem(doc)
@@ -1587,6 +1605,7 @@ async def read_connected_file(
     if doc.id not in ctx.document_ids:
         ctx.document_ids.append(doc.id)
     ctx.connected_bytes += doc.byte_size
+    ctx.tool_meta[DOCUMENT_META_KEY] = str(doc.id)
 
     lower = (doc.filename or "").lower()
     ext = Path(lower).suffix.lstrip(".") or "unknown"

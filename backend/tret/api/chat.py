@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from tret.api.auth import current_user
-from tret.api.chat_files import autosave_reply, drafted_files_of_runs
+from tret.api.chat_files import autosave_reply, drafted_files_of_runs, recent as save_is_recent
 from tret.api.connections import USE_ACTION, require_connections_gate
 from tret.api.workspace import WorkspaceContext, current_project, current_workspace, project_in_workspace
 from tret.config import get_settings
@@ -774,12 +774,17 @@ async def _enrich_messages(db: AsyncSession, conv: Conversation) -> list[dict]:
 
 
 def _saved_file_status(f: Finding, upload: dict) -> str:
-    """uploaded | failed | pending_approval | rejected. `failed` only when an
-    upload was actually attempted and did not succeed."""
+    """uploaded | failed | pending_approval | rejected. `failed` when an upload was
+    attempted and did not succeed, and for a chat save that never got an outcome
+    (its process died) once `SAVE_IN_PROGRESS_SECONDS` have passed; an agent's
+    proposal awaiting approval stays `pending_approval`."""
     if upload.get("status"):
         return "uploaded" if upload["status"] == "uploaded" else "failed"
     if f.status == "rejected":
         return "rejected"
+    payload = f.payload or {}
+    if f.schema_slug == "connected_write" and payload.get("saved_from") == "chat_save" and not save_is_recent(f):
+        return "failed"
     return "pending_approval"
 
 
@@ -807,6 +812,9 @@ def _saved_file(f: Finding) -> dict:
         # Autosave (cohort): saved without a click; `message`/`fence` say which
         # block of which reply this is (first message of the reply, index among all fences).
         "auto": bool(payload.get("auto")),
+        # A save made from the chat (autosave or a click), as opposed to an agent's
+        # proposal waiting for approval: only these are polled for while pending.
+        "chat_save": payload.get("saved_from") == "chat_save",
         "message": payload.get("message"),
         "fence": payload.get("fence"),
         # A drafted file (draft_file) this save came from, and a member's own edit.

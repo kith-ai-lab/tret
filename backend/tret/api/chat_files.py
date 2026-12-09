@@ -465,7 +465,9 @@ def _same_destination(payload: dict, target: connections_service.WriteTarget, ki
     return resolved.get("drive_id", target.drive_id) == target.drive_id and resolved.get("item_id", target.item_id) == target.item_id
 
 
-def _recent(finding: Finding) -> bool:
+def recent(finding: Finding) -> bool:
+    """True while a save nobody has decided yet may still be going on:
+    created less than `SAVE_IN_PROGRESS_SECONDS` ago."""
     created = finding.created_at
     if created is None:
         return True
@@ -503,7 +505,7 @@ async def _latest_save(
         status = (payload.get("upload") or {}).get("status")
         if f.status == "rejected" or status not in (None, "uploaded"):
             continue
-        if status is None and not _recent(f):
+        if status is None and not recent(f):
             continue
         if _version_key(str(payload["filename"])) != key or not _same_destination(payload, target, kind):
             continue

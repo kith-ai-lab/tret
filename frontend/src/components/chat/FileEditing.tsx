@@ -6,6 +6,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 
 import { chatFilesApi, refusalMessage, type SaveFileResult } from '../../api/client'
+import { announcePendingSave } from './autosavePoll'
 import { FolderSelect, NoTargetButton, unchangedText, useMountedLock, useSaveTargets } from './SaveToFolder'
 import './chat-thread.css'
 
@@ -101,6 +102,7 @@ export function FileEditor({
       if (result.unchanged || result.status === 'pending') {
         // The same bytes are already saved (or still uploading): not a failure, and no new version.
         void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
+        if (result.status === 'pending') announcePendingSave(conversationId)
         if (mounted.current) setNotice(unchangedText(result))
       } else if (result.status === 'uploaded') {
         void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })

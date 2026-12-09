@@ -211,6 +211,16 @@ async def test_r03_read_html_gives_visible_text_and_raw_gives_source(env, reads)
     assert "SCRIPTTEXT" in raw and "<h1>" in raw
 
 
+async def test_read_tools_put_the_document_id_on_the_result_meta(env, reads):
+    reads["doc"] = await _stored_doc(env, "brief.html", BRIEF)
+    ctx = _ctx(env)
+    await tools_module.read_connected_file(ctx, "m365:d1:i1")
+    assert ctx.tool_meta["document_id"] == str(reads["doc"].id)
+    ctx.tool_meta = {}  # the read above attached the document to this run
+    await tools_module.read_document(ctx, str(reads["doc"].id))
+    assert ctx.tool_meta["document_id"] == str(reads["doc"].id)
+
+
 async def test_r03_svg_raw(env, reads):
     svg = b'<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>'
     reads["doc"] = await _stored_doc(env, "logo.svg", svg)
