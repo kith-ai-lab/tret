@@ -62,6 +62,17 @@ for what to check on an existing install.
 
 ### Added
 
+- **A `calculate` tool makes totals traceable.** Plain arithmetic (`+ - * / **`, `sum`, `min`,
+  `max`, `abs`, `round`, `mean`) on exact decimals, with no code execution. The number check
+  accepts the result only when every operand is a figure already retrieved or given in the run
+  (100, 1000, 1,000,000 and 1 to 12 may scale a figure), and only when the result depends on
+  each of them, so a total can be stated with its working and an invented number cannot be passed
+  through it. The tool is added to agents that have `measure_file`.
+- **Live formulas in Excel files.** In a CSV passed to `convert_file`, a cell such as
+  `=SUM(B2:B9)` becomes a formula when it uses only numbers, cells and ranges of the same sheet
+  (inside Excel's grid, with a cap on range size), basic arithmetic and SUM, AVERAGE, MIN, MAX,
+  COUNT, COUNTA, ROUND, ROUNDUP, ROUNDDOWN, ABS, IF, SUMPRODUCT or MEDIAN. Every other cell that
+  starts with `=`, `+`, `-` or `@` is stored as text, as before.
 - **Word, PowerPoint and Excel files from chat.** A new `convert_file` tool turns a file the agent
   drafted with `draft_file` into an Office file: Markdown to `.docx` or `.pptx` (a level 1 or 2
   heading starts each slide), CSV to `.xlsx` (one sheet, bold frozen header, clean numbers typed,
@@ -688,6 +699,19 @@ for what to check on an existing install.
 
 ### Fixed
 
+- **Helpers: the agent is told its limits and plans to fit.** The `delegate_parallel` and
+  `spawn_subagent` descriptions state the run's limits (tasks per call, delegated runs per run),
+  refusals say how many remain and what to do next, and each result reports how many are left.
+  Before, the agent learned the limits only by being refused part-way through.
+- **Saving the same content twice no longer makes a second version.** A chat save whose content
+  matches the latest save of that file in the same folder returns that save marked `unchanged`
+  (manual saves and autosave). A save to another folder, or changed content, is written as before.
+- **`convert_file` reports what it made.** The slide count of a PowerPoint (a title slide is
+  always first, so N slides need N-1 `##` sections) and the rows, columns and formulas of an Excel
+  file, in the result and as measured figures for the number check.
+- **The number check measures instead of offering to.** The rewrite request tells the agent to
+  call `measure_file`, or use the length `fetch_url` and `capture_source` now report for a page,
+  and not to ask the user to count. The chat badge names the figures the check questioned.
 - **The number check no longer strips true facts about a file Tret drafted.** New `measure_file`
   tool (seeded on the Chat Assistant, backfilled on existing workspaces) reports a drafted file's
   characters, words, lines and bytes, plus CSV rows and columns and HTML visible text and

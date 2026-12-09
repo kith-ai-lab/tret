@@ -286,6 +286,42 @@ async def test_spawn_subagent_happy_path(db, monkeypatch):  # noqa: F811
     assert "recorded no findings" in result["note"]
 
 
+async def test_spawn_subagent_reports_delegated_runs_left(db, monkeypatch):  # noqa: F811
+    from tret.config import get_settings
+
+    monkeypatch.setenv("TRET_MAX_CHILDREN_PER_RUN", "6")
+    get_settings.cache_clear()
+    try:
+        ctx, _workspace_id = await _seeded_ctx(
+            db, monkeypatch, _SubagentEngine(report="REPORT: done.")
+        )
+        ctx.children_started = 2
+        result = json.loads(await spawn_subagent(ctx, instructions=LONG_ENOUGH))
+        assert result["limits"] == "Delegated runs left in this run: 3."
+        assert "Delegated runs left" not in result["output"]
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_spawn_subagent_at_the_lifetime_cap_says_what_to_do(db, monkeypatch):  # noqa: F811
+    from tret.config import get_settings
+
+    monkeypatch.setenv("TRET_MAX_CHILDREN_PER_RUN", "2")
+    get_settings.cache_clear()
+    try:
+        ctx, _workspace_id = await _seeded_ctx(
+            db, monkeypatch, _SubagentEngine(report="REPORT: done.")
+        )
+        ctx.children_started = 2
+        with pytest.raises(ToolError) as excinfo:
+            await spawn_subagent(ctx, instructions=LONG_ENOUGH)
+        assert "already started 2 of its 2" in str(excinfo.value)
+        assert "Finish the work here" in str(excinfo.value)
+        assert ctx.children_started == 2
+    finally:
+        get_settings.cache_clear()
+
+
 async def test_spawn_subagent_report_capped_and_truncated(db, monkeypatch):  # noqa: F811
     long_report = "x" * (SUBAGENT_REPORT_MAX_CHARS + 500)
     ctx, _ws = await _seeded_ctx(db, monkeypatch, _SubagentEngine(report=long_report))

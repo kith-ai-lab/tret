@@ -74,7 +74,19 @@ Once a run has drafted or converted a file, a plain count under 100 of its own
 tabs, sections, headings or slides ("12 tabs") is exempt, because no source can
 contain it. "Panels", rows, columns, pages, characters, words, lines and bytes
 are not exempt: they either have a measured value to match or describe source
-data.
+data. `fetch_url` and `capture_source` report the character and word count of
+the page text they extracted in the same way, and `convert_file` reports the
+slides of a deck and the rows, columns and formulas of a workbook.
+
+A total or other derived figure is backed through `calculate`. The engine reads
+the expression as data and accepts the result only when every operand is
+already supported in the run, or is a scaling constant (100, 1000, 1,000,000,
+1 to 12) that multiplies or divides a supported figure, and only when the
+result changes if each supported operand changes. A term built from constants
+alone, a figure multiplied by zero and a figure that cancels itself are all
+refused, so the tool cannot be used to give an invented number a source. One
+limit is accepted: any figures in the run's evidence can be combined, including
+ones that are there by chance (a page number, a year).
 
 Code is not prose. Fenced css, js/ts, python, shell and sql blocks and inline
 `code` spans are skipped (a stylesheet's `padding: 5%` is not a cited figure);

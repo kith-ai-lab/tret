@@ -70,6 +70,7 @@ from tret.engine.tools import (
     RunContext,
     execute_tool,
     get_builtin_tools,
+    with_delegation_limits,
     offered_database_tools,
     withheld_connector_tools,
     withheld_web_tools,
@@ -138,6 +139,8 @@ from tret.services.transcript import (
 )
 from tret.engine.degenerate import DegenerateDetector, strip_degenerate_tail
 from tret.engine.grounding import (
+    CALCULATE_TOOL,
+    CALCULATED_META_KEY,
     MEASURED_META_KEY,
     evidence_numbers,
     grounding_nudge_message,
@@ -2048,6 +2051,10 @@ class HarnessEngine:
         # pure over `model_policy`, but computing it twice would risk the two
         # call sites drifting if `model_policy` is ever mutated in between.
         objective = objective_of(model_policy)
+        # Tell the model the delegation limits that apply to this run up front.
+        tool_specs = with_delegation_limits(
+            tool_specs, objective=objective, member_cap=guard_cfg.max_subagents
+        )
         assembled = assemble_context(
             harness,
             pack,
@@ -2350,6 +2357,10 @@ class HarnessEngine:
         grounding_failures = 0
         grounding_first_unsupported: list[str] | None = None
         grounding_last_unsupported: list[str] | None = None
+        # Every figure flagged in ANY attempt, de-duplicated, in order of first
+        # flag: `run.grounding["flagged"]` (what the chat badge names; a second
+        # attempt can flag figures the first draft did not).
+        grounding_flagged: list[str] = []
         # False until the loop evaluates its first not-tool-calls turn; see
         # that turn's own comment for what this guards in the fallback below.
         grounding_final_reply_blank = False
@@ -3192,6 +3203,7 @@ class HarnessEngine:
                             "unsupported_detail": [],
                             "unvetted": [],
                             "first_unsupported": [],
+                            "flagged": [],
                         }
                     elif not run_has_retrieval_evidence(messages, ctx.retrieved_values):
                         # No tool ever ran this run and nothing was retrieved
@@ -3209,6 +3221,7 @@ class HarnessEngine:
                             "unsupported_detail": [],
                             "unvetted": [],
                             "first_unsupported": [],
+                            "flagged": [],
                         }
                     else:
                         # `messages` already carries this turn's own assistant
@@ -3231,6 +3244,7 @@ class HarnessEngine:
                             if grounding_first_unsupported is None:
                                 grounding_first_unsupported = unsupported
                             grounding_last_unsupported = unsupported
+                            grounding_flagged.extend(f for f in unsupported if f not in grounding_flagged)
                             grounding_failures += 1
                             # Never spend the LAST iteration on a nudge: there
                             # is no further turn left for the rewrite it would
@@ -3252,6 +3266,9 @@ class HarnessEngine:
                                             unsupported,
                                             can_measure_file=any(
                                                 s.name == "measure_file" for s in tool_specs
+                                            ),
+                                            can_calculate=any(
+                                                s.name == CALCULATE_TOOL for s in tool_specs
                                             ),
                                         ),
                                         meta={
@@ -3288,6 +3305,7 @@ class HarnessEngine:
                                 drafted_file=drafted_file,
                             ),
                             "first_unsupported": grounding_first_unsupported or [],
+                            "flagged": list(grounding_flagged),
                             "skipped_code_blocks": skipped_code_blocks(final_text),
                         }
                 # R13: a reply that carries HTML gets one structural check, and
@@ -3493,6 +3511,9 @@ class HarnessEngine:
                 if not is_error and ctx.tool_meta.get(MEASURED_META_KEY):
                     # Figures the engine itself measured (grounding.py reads only this).
                     meta[MEASURED_META_KEY] = list(ctx.tool_meta[MEASURED_META_KEY])
+                if not is_error and ctx.tool_meta.get(CALCULATED_META_KEY):
+                    # What `calculate` worked out (grounding.py reads only this).
+                    meta[CALCULATED_META_KEY] = dict(ctx.tool_meta[CALCULATED_META_KEY])
                 ctx.tool_meta = {}
                 if repeated:
                     meta[REPEATED_CALL_KEY] = repeated
@@ -3807,6 +3828,7 @@ class HarnessEngine:
                 "unsupported_detail": [],
                 "unvetted": [],
                 "first_unsupported": grounding_first_unsupported or [],
+                "flagged": list(grounding_flagged),
             }
 
         # ── finish ───────────────────────────────────────────────────────────

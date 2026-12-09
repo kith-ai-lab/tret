@@ -100,7 +100,8 @@ async def test_resave_renames_instead_of_failing(env, conn, graph, monkeypatch):
     # off here to exercise OneDrive's rename-on-conflict, which stays as the backstop.
     monkeypatch.setattr(chat_files, "versioned_name", lambda name, earlier: name)
     first = await _save(env, filename="deck.html", message=0, fence=3)
-    second = await _save(env, filename="deck.html", message=0, fence=3)
+    # the same bytes again would be an "unchanged" save; a member edit is a real second write
+    second = await _save(env, filename="deck.html", message=0, fence=3, content="<p>edited</p>")
     assert first["filename"] == "deck.html" and second["filename"] == "deck 1.html"
     assert second["requested_filename"] == "deck.html"
     deck_calls = [c for c in graph if c["filename"] == "deck.html"]

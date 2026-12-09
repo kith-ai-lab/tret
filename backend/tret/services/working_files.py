@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+from dataclasses import dataclass
 
 from tret.services import export_office
 from tret.services.html_sanitize import render_markdown
@@ -59,6 +60,242 @@ class ConversionError(ValueError):
     """The text cannot be turned into that file; the message is for the model."""
 
 
+# ── formulas: a strict allowlist ─────────────────────────────────────────────
+# A CSV cell starting with `=` becomes a live formula ONLY when the whole text
+# tokenizes and parses inside the small grammar below; anything else (a quote, a
+# sheet or workbook reference, a name, any other function, `&`, `%`, ...) is
+# stored as text exactly as before. The validator fails closed: every character
+# must belong to a token, every function and cell reference is checked, and the
+# result is rebuilt from the tokens (uppercase), never copied from the input.
+FORMULA_MAX_CHARS = 200
+FORMULA_MAX_DEPTH = 20
+# function -> (fewest, most) arguments; None = no upper limit
+FORMULA_FUNCTIONS: dict[str, tuple[int, int | None]] = {
+    "SUM": (1, None), "AVERAGE": (1, None), "MIN": (1, None), "MAX": (1, None),
+    "COUNT": (1, None), "COUNTA": (1, None), "SUMPRODUCT": (1, None), "MEDIAN": (1, None),
+    "ROUND": (2, 2), "ROUNDUP": (2, 2), "ROUNDDOWN": (2, 2),
+    "ABS": (1, 1), "IF": (2, 3),
+}
+_FORMULA_NUMBER_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
+_FORMULA_WORD_RE = re.compile(r"[A-Za-z$][A-Za-z0-9$_.]*")
+_FORMULA_CELL_RE = re.compile(r"\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}")
+_FORMULA_COMPARISONS = ("<=", ">=", "<>", "=", "<", ">")
+# Excel's grid, and how much of it one formula may sweep (a SUMPRODUCT over a whole
+# sheet would make the file slow to open).
+FORMULA_MAX_COLUMN = 16384  # XFD
+FORMULA_MAX_ROW = 1_048_576
+FORMULA_MAX_RANGE_CELLS = 1_000_000
+FORMULA_MAX_TOTAL_CELLS = 2_000_000
+_FORMULA_CELL_PARTS_RE = re.compile(r"\$?([A-Z]{1,3})\$?([0-9]+)")
+
+
+def _cell_position(ref: str) -> tuple[int, int] | None:
+    """`(column, row)` of one cell reference, or None when it lies outside Excel's grid."""
+    m = _FORMULA_CELL_PARTS_RE.fullmatch(ref.upper())
+    if m is None:
+        return None
+    column = 0
+    for ch in m.group(1):
+        column = column * 26 + ord(ch) - 64
+    row = int(m.group(2))
+    if not 1 <= column <= FORMULA_MAX_COLUMN or not 1 <= row <= FORMULA_MAX_ROW:
+        return None
+    return column, row
+
+
+def _references_fit(tokens: list[tuple[str, str]]) -> bool:
+    """Every reference is on the grid, every range is at most `FORMULA_MAX_RANGE_CELLS`
+    cells (corners in either order) and all ranges together at most `FORMULA_MAX_TOTAL_CELLS`."""
+    total = 0
+    for kind, text in tokens:
+        if kind != "ref":
+            continue
+        corners = [_cell_position(part) for part in text.split(":")]
+        if any(c is None for c in corners):
+            return False
+        if len(corners) == 2:
+            (c1, r1), (c2, r2) = corners  # type: ignore[misc]
+            area = (abs(c1 - c2) + 1) * (abs(r1 - r2) + 1)
+            if area > FORMULA_MAX_RANGE_CELLS:
+                return False
+            total += area
+    return total <= FORMULA_MAX_TOTAL_CELLS
+
+
+def _formula_tokens(body: str) -> list[tuple[str, str]] | None:
+    """`[(kind, text)]` for the formula body (without the `=`), or None when any
+    character is not part of an allowed token. Kinds: num, ref, func, op, lparen,
+    rparen, comma."""
+    tokens: list[tuple[str, str]] = []
+    i, n = 0, len(body)
+
+    def next_non_space(at: int) -> str:
+        while at < n and body[at] == " ":
+            at += 1
+        return body[at] if at < n else ""
+
+    while i < n:
+        ch = body[i]
+        if ch == " ":
+            i += 1
+        elif ch.isascii() and (ch.isdigit() or ch == "."):
+            m = _FORMULA_NUMBER_RE.match(body, i)
+            if m is None or (m.end() < n and (body[m.end()].isalnum() or body[m.end()] in "$_.")):
+                return None
+            tokens.append(("num", m.group()))
+            i = m.end()
+        elif ch.isascii() and (ch.isalpha() or ch == "$"):
+            m = _FORMULA_WORD_RE.match(body, i)
+            if m is None:
+                return None
+            word = m.group()
+            i = m.end()
+            if next_non_space(i) == "(":
+                if word.upper() not in FORMULA_FUNCTIONS:
+                    return None
+                tokens.append(("func", word.upper()))
+                continue
+            if not _FORMULA_CELL_RE.fullmatch(word):
+                return None  # a defined name, a column, a bare identifier
+            ref = word.upper()
+            if i < n and body[i] == ":":  # a range: a second cell reference right after the colon
+                m2 = _FORMULA_WORD_RE.match(body, i + 1)
+                if m2 is None or not _FORMULA_CELL_RE.fullmatch(m2.group()):
+                    return None
+                if m2.end() < n and body[m2.end()] == ":":
+                    return None
+                ref += ":" + m2.group().upper()
+                i = m2.end()
+            tokens.append(("ref", ref))
+        elif ch in "+-*/^":
+            tokens.append(("op", ch))
+            i += 1
+        elif ch == "(":
+            tokens.append(("lparen", ch))
+            i += 1
+        elif ch == ")":
+            tokens.append(("rparen", ch))
+            i += 1
+        elif ch == ",":
+            tokens.append(("comma", ch))
+            i += 1
+        else:
+            for op in _FORMULA_COMPARISONS:
+                if body.startswith(op, i):
+                    tokens.append(("cmp", op))
+                    i += len(op)
+                    break
+            else:
+                return None  # quotes, !, [, ], :, ;, |, @, #, &, %, tabs, non-ASCII, ...
+    return tokens
+
+
+class _FormulaParser:
+    """Recursive descent over the tokens: comparison > additive > term > power >
+    unary > primary. Only checks the shape; it builds nothing."""
+
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+
+    def _peek(self) -> tuple[str, str]:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else ("end", "")
+
+    def _take(self) -> tuple[str, str]:
+        tok = self._peek()
+        self.pos += 1
+        return tok
+
+    def parse(self) -> bool:
+        return self._expr(0) and self.pos == len(self.tokens)
+
+    def _expr(self, depth: int) -> bool:
+        if depth > FORMULA_MAX_DEPTH or not self._additive(depth):
+            return False
+        while self._peek()[0] == "cmp":
+            self._take()
+            if not self._additive(depth):
+                return False
+        return True
+
+    def _additive(self, depth: int) -> bool:
+        if not self._term(depth):
+            return False
+        while self._peek() in (("op", "+"), ("op", "-")):
+            self._take()
+            if not self._term(depth):
+                return False
+        return True
+
+    def _term(self, depth: int) -> bool:
+        if not self._power(depth):
+            return False
+        while self._peek() in (("op", "*"), ("op", "/")):
+            self._take()
+            if not self._power(depth):
+                return False
+        return True
+
+    def _power(self, depth: int) -> bool:
+        if not self._unary(depth):
+            return False
+        while self._peek() == ("op", "^"):
+            self._take()
+            if not self._unary(depth):
+                return False
+        return True
+
+    def _unary(self, depth: int) -> bool:
+        while self._peek() in (("op", "+"), ("op", "-")):
+            self._take()
+        return self._primary(depth)
+
+    def _primary(self, depth: int) -> bool:
+        kind, text = self._take()
+        if kind in ("num", "ref"):
+            return True
+        if kind == "lparen":
+            return self._expr(depth + 1) and self._take()[0] == "rparen"
+        if kind == "func":
+            if self._take()[0] != "lparen":
+                return False
+            args = 1
+            if not self._expr(depth + 1):
+                return False
+            while self._peek()[0] == "comma":
+                self._take()
+                args += 1
+                if not self._expr(depth + 1):
+                    return False
+            least, most = FORMULA_FUNCTIONS[text]
+            return self._take()[0] == "rparen" and args >= least and (most is None or args <= most)
+        return False
+
+
+def validate_formula(text: str) -> str | None:
+    """The formula (`=SUM(B2:B9)`, rebuilt from its tokens, functions and cell
+    references uppercase) when `text` is entirely inside the allowlist, else None.
+    Only text starting with `=` can pass; a leading `+`, `-`, `@`, tab or CR never
+    does, and neither does anything over 200 characters."""
+    if not text.startswith("=") or len(text) > FORMULA_MAX_CHARS:
+        return None
+    tokens = _formula_tokens(text[1:])
+    if not tokens or not _FormulaParser(tokens).parse() or not _references_fit(tokens):
+        return None
+    return "=" + "".join(t for _, t in tokens)
+
+
+@dataclass(frozen=True)
+class XlsxResult:
+    """A converted sheet and what is in it. `rows` counts the header row."""
+
+    data: bytes
+    rows: int
+    columns: int
+    formulas: int
+    kept_as_text: int  # `=` cells outside the allowlist, stored as text
+
+
 def markdown_to_docx(markdown_text: str, title: str) -> bytes:
     """A plain (no cover page) Word file from Markdown."""
     return export_office.render_docx(
@@ -70,6 +307,91 @@ def markdown_to_pptx(markdown_text: str, title: str) -> bytes:
     """A PowerPoint file from Markdown: each level-1/2 heading starts a slide."""
     return export_office.render_pptx(
         render_markdown(markdown_text), title, [], None, provenance=False
+    )
+
+
+@dataclass(frozen=True)
+class PptxStructure:
+    """What a rendered deck holds, read back from its own bytes and the Markdown it
+    came from. `slides` counts the title slide; `continuation`, `overview` and `notes`
+    count only slides the renderer ADDED (a heading the author wrote is not one)."""
+
+    slides: int
+    continuation: int
+    overview: bool
+    notes: bool
+
+
+_MD_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+_MD_RULE_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+_MD_FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
+
+
+def _source_outline(markdown: str) -> tuple[list[str], bool, bool]:
+    """From the Markdown source: the heading texts (markup stripped, as a slide title
+    would show them), whether text comes before the first level-1/2 heading (a leading
+    level-1 title aside), and whether a `---` rule is followed by content other than a
+    level-1/2 heading. Fenced code is skipped."""
+    headings: list[str] = []
+    preamble = notes = False
+    seen_content = seen_split = False  # any non-blank line so far / a level-1/2 heading met
+    pending_rule = False
+    in_fence = False
+    for line in markdown.splitlines():
+        if _MD_FENCE_RE.match(line):
+            in_fence = not in_fence
+            content, level = True, 0
+        elif in_fence:
+            content, level = True, 0
+        elif not line.strip():
+            continue
+        elif m := _MD_HEADING_RE.match(line):
+            level = len(m.group(1))
+            headings.append(re.sub(r"[*_`]", "", m.group(2)).strip())
+            content = level > 2
+            if level == 1 and not seen_content:
+                seen_content = True  # the document title
+                continue
+        elif _MD_RULE_RE.match(line):
+            if seen_split:
+                pending_rule = True
+            seen_content = True
+            continue
+        else:
+            content, level = True, 0
+        seen_content = True
+        if level in (1, 2):
+            seen_split, pending_rule = True, False
+            continue
+        if content and not seen_split:
+            preamble = True
+        if content and pending_rule:
+            notes, pending_rule = True, False
+    return headings, preamble, notes
+
+
+def pptx_structure(data: bytes, markdown: str) -> PptxStructure:
+    """Reopen a deck and count its slides (never an estimate from the Markdown). Which
+    of them the renderer added (an Overview for text before the first heading, a Notes
+    slide after a `---` rule, "(cont.)" slides for long sections) is decided from the
+    Markdown `markdown` the deck was made from, not from titles alone: an author's own
+    `## Overview`, `## Notes` or `## Costs (cont.)` is not reported as added. When the
+    source cannot settle it, nothing is claimed."""
+    from pptx import Presentation
+
+    prs = Presentation(io.BytesIO(data))
+    titles = [
+        (s.shapes.title.text_frame.text if s.shapes.title is not None else "").strip()
+        for s in prs.slides
+    ]
+    body = titles[1:]  # the first slide is always the title slide
+    headings, preamble, notes = _source_outline(markdown)
+    written = {h.casefold() for h in headings}
+    return PptxStructure(
+        slides=len(titles),
+        continuation=sum(t.endswith("(cont.)") and t.casefold() not in written for t in body),
+        overview="Overview" in body and preamble and "overview" not in written,
+        notes="Notes" in body and notes and "notes" not in written,
     )
 
 
@@ -98,10 +420,18 @@ def _read_csv(csv_text: str):
 
 
 def csv_to_xlsx(csv_text: str, title: str = "Sheet1") -> bytes:
+    """The bytes of `build_xlsx`."""
+    return build_xlsx(csv_text, title).data
+
+
+def build_xlsx(csv_text: str, title: str = "Sheet1") -> XlsxResult:
     """One worksheet from CSV text. Header row bold and frozen; clean numbers
-    typed; everything else text. Text is never evaluated: a cell that starts
-    with `=`, `+`, `-`, `@`, tab or CR is stored as a string, so a CSV cannot
-    plant a formula in the member's workbook.
+    typed; everything else text. A cell that starts with `+`, `-`, `@`, tab or CR
+    is always stored as a string, and so is a cell starting with `=` unless the
+    whole text passes `validate_formula` (a small allowlist of arithmetic, same-sheet
+    cell references and a few functions): then it is a live formula. A CSV can
+    therefore never plant a command, a link or an external reference in the
+    member's workbook.
 
     Two streaming passes, never the whole CSV as a list: the first counts rows,
     cells and column widths and stops at the first limit it passes; the second
@@ -149,6 +479,7 @@ def csv_to_xlsx(csv_text: str, title: str = "Sheet1") -> bytes:
             max(w + 2, _XLSX_COLUMN_MIN_WIDTH), _XLSX_COLUMN_MAX_WIDTH
         )
     bold = Font(bold=True)
+    formulas = kept_as_text = 0
     for r, row in enumerate(_read_csv(csv_text), start=1):
         cells = []
         for raw in row:
@@ -163,8 +494,14 @@ def csv_to_xlsx(csv_text: str, title: str = "Sheet1") -> bytes:
             if not is_text:
                 cells.append(value)
             elif text.startswith(_FORMULA_LEADERS):
-                cell = WriteOnlyCell(ws, value=text)
-                cell.data_type = "s"  # openpyxl would otherwise store "=..." as a formula
+                formula = validate_formula(text)
+                cell = WriteOnlyCell(ws, value=formula or text)
+                if formula:
+                    cell.data_type = "f"
+                    formulas += 1
+                else:
+                    cell.data_type = "s"  # openpyxl would otherwise store "=..." as a formula
+                    kept_as_text += text.startswith("=")
                 cells.append(cell)
             else:
                 cells.append(text)
@@ -174,4 +511,4 @@ def csv_to_xlsx(csv_text: str, title: str = "Sheet1") -> bytes:
         wb.save(out)
     except ValueError as e:  # openpyxl refusing a value it cannot store
         raise ConversionError(f"The CSV could not be put in a sheet: {e}") from e
-    return out.getvalue()
+    return XlsxResult(out.getvalue(), nrows, width, formulas, kept_as_text)

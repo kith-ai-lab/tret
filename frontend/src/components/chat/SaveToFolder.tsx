@@ -124,6 +124,11 @@ function savedText(result: SaveFileResult): string {
   return `Saved ${result.filename} to tret/${result.audit_filename ? ' (audit file written too)' : ''}`
 }
 
+/** Saving identical content again writes nothing: say which save already has it. */
+export function unchangedText(result: SaveFileResult): string {
+  return `Already saved as ${result.filename} — nothing has changed`
+}
+
 export function FolderSelect({ s }: { s: ReturnType<typeof useSaveTargets> }) {
   if (s.targets.length < 2) return null
   return (
@@ -193,7 +198,10 @@ export function SaveToFolder({
         target_slug: s.slug || undefined,
       })
       if (!mounted.current) return
-      if (result.status === 'uploaded') {
+      if (result.unchanged) {
+        setMessage({ kind: 'ok', text: unchangedText(result) })
+        void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
+      } else if (result.status === 'uploaded') {
         setMessage({ kind: 'ok', text: savedText(result) })
         void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
       } else {
@@ -258,6 +266,7 @@ export function SaveAll({
     setSaving(true)
     setMessage(null)
     const saved: string[] = []
+    let unchanged = 0
     const failed: string[] = []
     for (const b of blocks) {
       try {
@@ -267,7 +276,8 @@ export function SaveAll({
           fence: b.fence,
           target_slug: s.slug || undefined,
         })
-        if (result.status === 'uploaded') saved.push(result.filename)
+        if (result.unchanged) unchanged += 1
+        else if (result.status === 'uploaded') saved.push(result.filename)
         else failed.push(`${b.filename} (${result.error ?? 'could not save'})`)
       } catch (err) {
         failed.push(`${b.filename} (${refusalMessage(err)})`)
@@ -277,7 +287,9 @@ export function SaveAll({
     lock.current = false
     if (!mounted.current) return
     setSaving(false)
-    const head = `Saved ${saved.length} of ${blocks.length} to tret/${saved.length ? `: ${saved.join(', ')}` : ''}`
+    const head =
+      `Saved ${saved.length} of ${blocks.length} to tret/${saved.length ? `: ${saved.join(', ')}` : ''}` +
+      (unchanged ? ` (${unchanged} already saved, unchanged)` : '')
     setMessage(
       failed.length
         ? { kind: 'err', text: `${head}. Not saved: ${failed.join('; ')}` }

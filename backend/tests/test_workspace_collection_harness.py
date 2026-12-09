@@ -314,8 +314,9 @@ async def test_existing_chat_assistants_gain_measure_file(db, monkeypatch):
     await seed_chat_harness(db, ws.id)
     await db.flush()
     assert "measure_file" in old.tool_names and old.tool_names.count("draft_file") == 1
+    assert "calculate" in old.tool_names and old.tool_names.count("calculate") == 1
     fresh = await _workspace(db)
     await seed_chat_harness(db, fresh.id)
     await db.flush()
     seeded = await chat_harness_for_workspace(db, fresh.id)
-    assert "measure_file" in seeded.tool_names
+    assert "measure_file" in seeded.tool_names and "calculate" in seeded.tool_names

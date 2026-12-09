@@ -16,6 +16,8 @@ import {
   numbersNeedSourceDetail,
   pageProblems,
   showNumbers,
+  figuresNotIn,
+  withFigures,
 } from '../shared/plainWords'
 import './chat-thread.css'
 
@@ -95,6 +97,8 @@ export function buildChecks(message: ChatMessage, edition: Edition = 'standard')
 
   // ── Number check ──
   if (g) {
+    // Every figure flagged in any attempt (older messages only kept the first draft's).
+    const flagged = g.flagged && g.flagged.length > 0 ? g.flagged : (g.first_unsupported ?? [])
     if (g.status === 'off') {
       badges.push({
         key: 'numbers',
@@ -120,7 +124,7 @@ export function buildChecks(message: ChatMessage, edition: Edition = 'standard')
       badges.push({
         key: 'numbers',
         label: plain
-          ? numbersNeedSource(count)
+          ? withFigures(numbersNeedSource(count), g.unsupported)
           : `Number check: ${count} unverified${first ? ` (${describeUnsupported(first)})` : ''}`,
         tone: 'bad',
         detail: plain ? (
@@ -148,14 +152,18 @@ export function buildChecks(message: ChatMessage, edition: Edition = 'standard')
     } else if (g.status === 'repaired') {
       badges.push({
         key: 'numbers',
-        label: plain ? CHECK_WORDS.numbersFixed.label : 'Number check: rewritten once',
+        // A flagged total can stay in the reply once `calculate` backs it, so only the
+        // figures that are gone from the final text count as "fixed".
+        label: plain
+          ? withFigures(CHECK_WORDS.numbersFixed.label, figuresNotIn(flagged, message.content))
+          : 'Number check: rewritten once',
         tone: 'warn',
         detail: `${
           plain
             ? 'An earlier draft used numbers Tret could not source, so it rewrote the reply'
             : 'An earlier draft cited figures that were not retrieved; the reply was rewritten'
         } (${plural(g.attempts, 'attempt')}).${
-          g.first_unsupported && g.first_unsupported.length > 0 ? ` Removed: ${g.first_unsupported.join(', ')}.` : ''
+          flagged.length > 0 ? ` Flagged: ${flagged.join(', ')}.` : ''
         }`,
       })
     } else {

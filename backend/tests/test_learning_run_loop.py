@@ -302,6 +302,33 @@ async def test_default_repair_attempts_still_nudges_and_measures_overhead(world)
     assert overhead["repair_input_tokens"] > 0 and overhead["repair_output_tokens"] > 0
 
 
+async def test_flagged_accumulates_the_figures_of_every_attempt_without_repeats(world):
+    turns = [
+        FABRICATED,
+        ScriptedTurn(text="the retrieved record shows score 58 from vintage 2021"),
+        ScriptedTurn(text="the score is 58 and the confidence is 91%"),
+        ScriptedTurn(text="I could not find a score."),
+    ]
+    result, _ = await _freeform(world, turns)
+    g = result.run.grounding
+    assert g["status"] == "repaired" and g["attempts"] == 2
+    assert g["first_unsupported"] and g["flagged"][: len(g["first_unsupported"])] == g["first_unsupported"]
+    assert g["flagged"][-1] == "91%" and len(set(g["flagged"])) == len(g["flagged"])
+
+
+async def test_the_nudge_offers_calculate_only_when_the_run_has_it(world):
+    turns = [
+        FABRICATED,
+        ScriptedTurn(text="the retrieved record shows score 58 from vintage 2021"),
+        ScriptedTurn(text="I could not find a score."),
+    ]
+    nudge = lambda p: next(m.content for m in p.calls[2].messages if "Grounding check" in (m.content or ""))  # noqa: E731
+    _, provider = await _freeform(world, turns, tool_names=["lookup_dataset", "calculate"])
+    assert "`calculate`" in nudge(provider)
+    _, provider = await _freeform(world, turns)
+    assert "calculate" not in nudge(provider)
+
+
 async def test_the_nudge_offers_measure_file_only_when_the_run_has_it(world):
     turns = [
         FABRICATED,

@@ -267,15 +267,15 @@ async def test_concurrent_saves_of_one_stem_get_distinct_versions(env, conn, gra
     target = targets[0][0]
     from tret.db.engine import get_session_factory
 
-    async def one():
+    async def one(content):  # different bytes: identical ones are an "unchanged" save, not a version
         async with get_session_factory()() as db:
             conv = await db.get(type(env.conv), env.conv.id)
             run_ = await db.get(Run, run.id)
             return await chat_files.write_block(
-                db, **{**kw, "conv": conv, "run": run_}, target=target, filename="plan.md"
+                db, **{**kw, "conv": conv, "run": run_, "content": content}, target=target, filename="plan.md"
             )
 
-    a, b = await asyncio.gather(one(), one())
+    a, b = await asyncio.gather(one("# Plan\nx"), one("# Plan\ny"))
     assert sorted([a["requested_filename"], b["requested_filename"]]) == ["plan-v1.md", "plan-v2.md"]
     assert not chat_files._save_locks  # locks are released
 

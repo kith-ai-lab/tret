@@ -62,7 +62,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tret.config import get_settings
 from tret.db.models import DataRequest, Dataset, DatasetRow, Document, DocumentChunk, Finding, Project, Run
+from tret.engine.calculator import CalcError, evaluate as evaluate_expression
 from tret.engine.grounding import (
+    CALCULATED_META_KEY,
     GENERATED_MARKER,
     MEASURED_LINE_PREFIX,
     MEASURED_META_KEY,
@@ -980,7 +982,7 @@ async def fetch_url(ctx: RunContext, url: str) -> str:
             )
         if doc.id not in ctx.document_ids:
             ctx.document_ids.append(doc.id)
-        return _fetch_result_text(doc, replayed=True)
+        return _fetch_result_text(ctx, doc, replayed=True)
 
     max_fetches = int(settings.egress_research_max_fetches_per_run)
     if ctx.web_fetches >= max_fetches:
@@ -1023,7 +1025,7 @@ async def fetch_url(ctx: RunContext, url: str) -> str:
         byte_count=len(page.body),
         duration_ms=page.duration_ms,
     )
-    return _fetch_result_text(doc, replayed=False)
+    return _fetch_result_text(ctx, doc, replayed=False)
 
 
 # A reviewer's note rides in `Document.meta`, which is read back into prompts and
@@ -1107,7 +1109,7 @@ async def capture_source(
             )
         if doc.id not in ctx.document_ids:
             ctx.document_ids.append(doc.id)
-        return _capture_result_text(doc, replayed=True, expected_sha256=expected)
+        return _capture_result_text(ctx, doc, replayed=True, expected_sha256=expected)
 
     max_captures = int(settings.egress_capture_max_per_run)
     if ctx.web_captures >= max_captures:
@@ -1173,7 +1175,7 @@ async def capture_source(
         byte_count=len(page.body),
         duration_ms=page.duration_ms,
     )
-    return _capture_result_text(doc, replayed=False, expected_sha256=expected)
+    return _capture_result_text(ctx, doc, replayed=False, expected_sha256=expected)
 
 
 def _host_of(url: str) -> str:
@@ -1196,7 +1198,17 @@ def _page_query(page: FetchedPage) -> str:
     return max((_query_of(u) for u in urls), key=len)
 
 
-def _fetch_result_text(doc: Document, *, replayed: bool) -> str:
+def _page_length_line(ctx: RunContext, text: str) -> str:
+    """The extracted page text's total length (characters and words), as the
+    `Tret measured:` line and as structured data for the number check, so a
+    reply's "the page is 14,200 characters" rests on a measurement. The preview's
+    "N more characters" is only the remainder, never the total."""
+    return _measured_line(
+        ctx, f"the extracted page text is {len(text)} characters and {len(text.split())} words."
+    )
+
+
+def _fetch_result_text(ctx: RunContext, doc: Document, *, replayed: bool) -> str:
     meta = doc.meta or {}
     text = doc.extracted_text or ""
     preview = text[:FETCH_PREVIEW_CHARS]
@@ -1223,10 +1235,10 @@ def _fetch_result_text(doc: Document, *, replayed: bool) -> str:
         if more > 0
         else ""
     )
-    return f"{header}\n\n{UNVERIFIED_NOTICE}\n\n{preview}{tail}"
+    return f"{header}\n{_page_length_line(ctx, text)}\n\n{UNVERIFIED_NOTICE}\n\n{preview}{tail}"
 
 
-def _capture_result_text(doc: Document, *, replayed: bool, expected_sha256: str | None) -> str:
+def _capture_result_text(ctx: RunContext, doc: Document, *, replayed: bool, expected_sha256: str | None) -> str:
     meta = doc.meta or {}
     text = doc.extracted_text or ""
     preview = text[:FETCH_PREVIEW_CHARS]
@@ -1265,7 +1277,7 @@ def _capture_result_text(doc: Document, *, replayed: bool, expected_sha256: str 
         if more > 0
         else ""
     )
-    return f"{header}\n\n{UNVERIFIED_NOTICE}\n\n{preview}{tail}"
+    return f"{header}\n{_page_length_line(ctx, text)}\n\n{UNVERIFIED_NOTICE}\n\n{preview}{tail}"
 
 
 # ── connected sources: live SharePoint/OneDrive, read-only ───────────────────
@@ -2548,6 +2560,40 @@ def _measured_line(ctx: RunContext, figures: str) -> str:
     return f"{MEASURED_LINE_PREFIX}{figures}"
 
 
+@builtin(
+    "calculate",
+    "Do arithmetic on figures you have already retrieved or been given: totals, differences, "
+    "shares, averages. Pass the expression with the actual numbers, e.g. 1200 + 850 + 310. Use it "
+    "for every total or derived figure you state, and show the sum in the reply.",
+    {
+        "type": "object",
+        "required": ["expression"],
+        "properties": {
+            "expression": {
+                "type": "string",
+                "description": (
+                    "Arithmetic with + - * / ** and parentheses, plus sum, min, max, abs, round, "
+                    "mean or average of numbers. Plain numbers only: 1,200 and 12% are fine."
+                ),
+            },
+        },
+    },
+)
+async def calculate(ctx: RunContext, expression: str) -> str:
+    try:
+        calc = evaluate_expression(expression)
+    except CalcError as e:
+        raise ToolError(str(e)) from None
+    # Structured data for the number check (never parsed back out of the text): the
+    # literals the expression used and the result, see `grounding._calculated_result`.
+    ctx.tool_meta[CALCULATED_META_KEY] = {
+        "operands": list(calc.operands),
+        "result": calc.result,
+        "expression": calc.expression,
+    }
+    return f"{calc.expression} = {calc.result}"
+
+
 def _measure_html(text: str) -> list[str]:
     """Visible-text length and structural counts of an HTML file, from the same
     linear tokenizer the reply check and document extraction use."""
@@ -2674,9 +2720,16 @@ async def measure_file(ctx: RunContext, document_id: str) -> str:
     "Word (docx) and PowerPoint (pptx) are made from a Markdown file (.md or .txt); Excel (xlsx) "
     "from a CSV file (.csv, header row first). In a PowerPoint, every heading of level 1 or 2 "
     "starts a new slide, bullets and tables become slide content, and a long section continues "
-    "on a following slide; a leading # heading is the deck title. In a Word file the headings, "
+    "on a following slide; a leading # heading is the deck title. A title slide is always added "
+    "first, so for a deck of N slides in total write N-1 ## sections; check the slide count the "
+    "tool reports and, if it is not what the user asked for, fix the Markdown and convert again "
+    "before replying. In a Word file the headings, "
     "lists, tables and paragraphs keep their structure. In an Excel file numbers become numbers "
-    "and everything else stays text (formulas are never created). The result is a new working "
+    "and everything else stays text; in a CSV, a cell such as =SUM(B2:B9) becomes a live formula: "
+    "only basic arithmetic and SUM, AVERAGE, MIN, MAX, COUNT, ROUND, ABS, IF over cells of the "
+    "same sheet are kept as formulas, anything else starting with = stays text. Excel computes "
+    "the value when the file is opened, so do not state the computed total in the reply unless "
+    "you calculated it separately. The result is a new working "
     "file with its own document id, shown to the member under your reply with a Download button. "
     "Draft the text first; never try to build an Office file in run_analysis.",
     {
@@ -2730,14 +2783,44 @@ async def convert_file(ctx: RunContext, document_id: str, format: str) -> str:
         raise ToolError(f"{src.filename} is not a text file, so it cannot be converted") from None
     stem = src.filename.rsplit(".", 1)[0] if "." in src.filename else src.filename
     title = stem.replace("-", " ").replace("_", " ").strip().title() or "Document"
+    structure = ""  # what the model is told about the result, and the measured figures behind it
+    measured_structure = ""
     try:
         # CPU-bound rendering: off the event loop, like the deliverable exports.
         if format == "docx":
             data = await asyncio.to_thread(working_files.markdown_to_docx, text, title)
         elif format == "pptx":
             data = await asyncio.to_thread(working_files.markdown_to_pptx, text, title)
+            deck = await asyncio.to_thread(working_files.pptx_structure, data, text)
+            extras = [
+                *([f"{deck.continuation} continuation slide(s) for long sections"] if deck.continuation else []),
+                *(["an Overview slide for text before the first ## heading"] if deck.overview else []),
+                *(["a Notes slide for content after a --- rule"] if deck.notes else []),
+            ]
+            structure = (
+                f" The deck has {deck.slides} slides in total, including the title slide"
+                + (f" (of which {'; '.join(extras)})" if extras else "")
+                + ". If that is not the number of slides the member asked for, fix the Markdown and convert again."
+            )
+            measured_structure = f" The deck has {deck.slides} slides in total, including the title slide."
         else:
-            data = await asyncio.to_thread(working_files.csv_to_xlsx, text, title)
+            sheet = await asyncio.to_thread(working_files.build_xlsx, text, title)
+            data = sheet.data
+            structure = (
+                f" The sheet has {sheet.rows} rows (including the header row) and {sheet.columns} columns; "
+                f"{sheet.formulas} cells were written as live formulas"
+                + (
+                    f" and {sheet.kept_as_text} cells starting with = were kept as text because "
+                    "they are not in the allowed formula set"
+                    if sheet.kept_as_text
+                    else ""
+                )
+                + ". Excel computes formula values when the file is opened."
+            )
+            measured_structure = (
+                f" The sheet has {sheet.rows} rows and {sheet.columns} columns; "
+                f"{sheet.formulas} formulas and {sheet.kept_as_text} cells kept as text."
+            )
     except working_files.ConversionError as e:
         raise ToolError(str(e)) from e
     except export_office.RendererUnavailable as e:
@@ -2812,9 +2895,9 @@ async def convert_file(ctx: RunContext, document_id: str, format: str) -> str:
         ctx.document_ids.append(doc.id)
     return (
         f"Made {out_name} from {src.filename} — document {doc.id}, {len(data)} bytes, "
-        f"sha256 {sha[:12]}.{kept} The member sees it under your reply with a Download button; "
+        f"sha256 {sha[:12]}.{kept}{structure} The member sees it under your reply with a Download button; "
         "it is a finished file, so do not draft it again.\n"
-        + _measured_line(ctx, f"the {format} file is {_bytes_text(len(data))}.")
+        + _measured_line(ctx, f"the {format} file is {_bytes_text(len(data))}.{measured_structure}")
     )
 
 
@@ -4430,11 +4513,28 @@ async def _prepare_child(
     # settings (config.py).
     max_children = get_settings().max_children_per_run
     if max_children > 0 and ctx.children_started + reserve > max_children:
-        raise ToolError(
-            f"Delegation limit reached: this run has already started {ctx.children_started} of "
-            f"its {max_children} allowed delegated runs. Finish the work here with the tools you "
-            "have, or report what is missing."
-        )
+        remaining = max(0, max_children - ctx.children_started)
+        if remaining == 0:
+            raise ToolError(
+                f"Delegation limit reached: this run has already started {ctx.children_started} of "
+                f"its {max_children} allowed delegated runs. Finish the work here with the tools you "
+                "have, or report what is missing."
+            )
+        # Something remains but the whole batch does not fit: all-or-nothing,
+        # so say exactly how much would fit.
+        if reserve > 1:
+            fits = (
+                f"call again with at most {remaining} tasks"
+                if remaining > 1
+                else "use one spawn_subagent or run_harness_task call"
+            )
+            raise ToolError(
+                f"Delegation limit reached: this batch has {reserve} tasks but only {remaining} "
+                f"of this run's {max_children} delegated runs remain; {fits}, grouping parts "
+                "so each helper takes several. Nothing was started."
+            )
+        # reserve <= 1 with something remaining cannot exceed the limit: the
+        # `remaining == 0` branch above is the only way a single start is refused.
 
     if ctx.delegation_depth >= MAX_DELEGATION_DEPTH:
         raise ToolError(
@@ -5312,6 +5412,83 @@ def _fit_batch_results(results: list[dict], budget: int) -> None:
 
 
 
+def effective_fanout(objective: str | None, member_cap: int | None) -> int:
+    """Tasks one `delegate_parallel` call may carry for a run: `max_fanout`
+    (<= 0 is unlimited, returned as 0), narrowed for the thrift objectives and
+    by the workspace's `guardrails.max_subagents`."""
+    limit = get_settings().max_fanout
+    if objective in THRIFT_OBJECTIVES:
+        limit = min(limit, 2) if limit > 0 else 2
+    if member_cap is not None and member_cap > 0:
+        limit = min(limit, member_cap) if limit > 0 else member_cap
+    return max(0, limit)
+
+
+def _delegated_runs_left(ctx: RunContext) -> int | None:
+    """Delegated runs this run may still start; None when unlimited."""
+    max_children = get_settings().max_children_per_run
+    if max_children <= 0:
+        return None
+    return max(0, max_children - ctx.children_started)
+
+
+def _runs_left_line(ctx: RunContext) -> str | None:
+    left = _delegated_runs_left(ctx)
+    return None if left is None else f"Delegated runs left in this run: {left}."
+
+
+_GROUPING_ADVICE = (
+    " If the work has more parts than that, group them so each helper takes several; "
+    "do not start helpers for only some parts and do the rest alone."
+)
+
+
+def with_delegation_limits(
+    specs: list, *, objective: str | None, member_cap: int | None
+) -> list:
+    """The run's tool specs with the effective delegation numbers appended to the
+    `delegate_parallel` and `spawn_subagent` descriptions (a copy; the shared
+    builtin specs are never mutated)."""
+    import dataclasses
+
+    width = effective_fanout(objective, member_cap)
+    lifetime = get_settings().max_children_per_run
+    out = []
+    for spec in specs:
+        if spec.name == "delegate_parallel":
+            parts = []
+            if width == 1:
+                # delegate_parallel needs at least 2 tasks: with a width of 1 it cannot be used.
+                spec = dataclasses.replace(
+                    spec,
+                    description=f"{spec.description} Limits for this run: delegate_parallel is not "
+                    "usable in this run (it allows only 1 task per call and needs at least 2); use "
+                    "spawn_subagent one at a time instead."
+                    + (f" {lifetime} delegated runs in total." if lifetime > 0 else "")
+                    + _GROUPING_ADVICE,
+                )
+                out.append(spec)
+                continue
+            if width > 0:
+                parts.append(f"at most {width} tasks per call")
+            if lifetime > 0:
+                parts.append(f"{lifetime} delegated runs in total")
+            if parts:
+                spec = dataclasses.replace(
+                    spec,
+                    description=f"{spec.description} Limits for this run: {', '.join(parts)}."
+                    + _GROUPING_ADVICE,
+                )
+        elif spec.name == "spawn_subagent" and lifetime > 0:
+            spec = dataclasses.replace(
+                spec,
+                description=f"{spec.description} Limit for this run: {lifetime} delegated runs "
+                "in total, counting every helper any delegation tool starts." + _GROUPING_ADVICE,
+            )
+        out.append(spec)
+    return out
+
+
 async def _member_max_subagents(ctx: RunContext) -> int | None:
     """The workspace's `guardrails.max_subagents` (R25), clamped to the
     instance fan-out by `resolve_guardrails`; None when unset or unreadable."""
@@ -5429,18 +5606,34 @@ async def delegate_parallel(ctx: RunContext, tasks: list) -> str:
     # from scratch, so a wide fan-out is exactly the kind of spend
     # `token_conservation`/`eco` exist to avoid — those objectives may still
     # delegate, just not wide, so they are capped at 2 rather than refused.
-    limit = get_settings().max_fanout
-    if ctx.objective in THRIFT_OBJECTIVES:
-        limit = min(limit, 2) if limit > 0 else 2
     # R25: the workspace's own "subagents per call" setting can only narrow it.
-    member_cap = await _member_max_subagents(ctx)
-    if member_cap is not None and member_cap > 0:
-        limit = min(limit, member_cap) if limit > 0 else member_cap
+    limit = effective_fanout(ctx.objective, await _member_max_subagents(ctx))
     if limit > 0 and len(tasks) > limit:
+        left = _delegated_runs_left(ctx)
+        under = f" under the {ctx.objective} objective" if ctx.objective in THRIFT_OBJECTIVES else ""
+        if left == 0:
+            raise ToolError(
+                f"delegate_parallel allows at most {limit} tasks at a time{under} — got {len(tasks)}. "
+                "No delegated runs remain in this run, so start none: finish the work here with the "
+                "tools you have, or report what is missing."
+            )
+        if limit == 1 or left == 1:
+            why = (
+                f"delegate_parallel allows only {limit} task at a time{under}"
+                if limit == 1
+                else "only 1 delegated run remains in this run"
+            )
+            raise ToolError(
+                f"{why} — got {len(tasks)}, and delegate_parallel needs at least 2. Use a single "
+                "spawn_subagent or run_harness_task call instead (one at a time), grouping the "
+                "parts so that one helper takes them all."
+            )
+        next_n = limit if left is None else min(limit, left)
+        remaining_text = "" if left is None else f"; {left} delegated runs remain in this run"
         raise ToolError(
-            f"delegate_parallel allows at most {limit} tasks at a time"
-            f"{f' under the {ctx.objective} objective' if ctx.objective in THRIFT_OBJECTIVES else ''} "
-            f"— got {len(tasks)}. Run the rest in a second call."
+            f"delegate_parallel allows at most {limit} tasks at a time{under} "
+            f"— got {len(tasks)}. Call again with at most {next_n} tasks{remaining_text}. "
+            "If you have more parts than that, group them so each helper takes several."
         )
 
     batch_id = uuid.uuid4()
@@ -5481,7 +5674,10 @@ async def delegate_parallel(ctx: RunContext, tasks: list) -> str:
                     )
             except ToolError as e:
                 prefix = f"tasks[{i}] (subagent)" if item_kind == "subagent" else f"tasks[{i}] ({item['task_type']})"
-                raise ToolError(f"{prefix}: {e} — no task in this batch was started.") from e
+                reason = str(e)
+                if "Nothing was started" not in reason:
+                    reason += " — no task in this batch was started."
+                raise ToolError(f"{prefix}: {reason}") from e
             prepared.append(child)
         await ctx.db.commit()
     except BaseException:
@@ -5648,10 +5844,11 @@ async def delegate_parallel(ctx: RunContext, tasks: list) -> str:
         note += f"; {failed} failed"
     if any_findings:
         note += ". Findings are DRAFTS awaiting human approval — say so when you report them."
-    return json.dumps(
-        {"batch_id": str(batch_id), "results": results, "note": note},
-        default=str,
-    )
+    payload = {"batch_id": str(batch_id), "results": results, "note": note}
+    runs_left = _runs_left_line(ctx)
+    if runs_left:
+        payload["limits"] = runs_left
+    return json.dumps(payload, default=str)
 
 
 @builtin(
@@ -5738,7 +5935,11 @@ async def spawn_subagent(
         await _record_delegated_cost(ctx, prepared.child_id)
         if done is not None:
             _adopt_retrieved_values(ctx, engine, prepared.child_id)
-    return json.dumps(_summarize_child(prepared, done, findings), default=str)
+    summary = _summarize_child(prepared, done, findings)
+    runs_left = _runs_left_line(ctx)
+    if runs_left:
+        summary["limits"] = runs_left
+    return json.dumps(summary, default=str)
 
 
 @builtin(

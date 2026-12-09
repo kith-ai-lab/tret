@@ -59,6 +59,30 @@ export function numbersNeedSource(count: number): string {
   return `Numbers: ${count} need${count === 1 ? 's' : ''} a source`
 }
 
+/** At most `max` distinct figures, then "and N more": "4,200, 12% and 3 more". */
+export function namedFigures(values: readonly string[] | null | undefined, max = 5): string {
+  const unique = [...new Set((values ?? []).map((v) => String(v).trim()).filter(Boolean))]
+  if (unique.length <= max) return unique.join(', ')
+  return `${unique.slice(0, max).join(', ')} and ${unique.length - max} more`
+}
+
+/** A badge label followed by the figures it is about: "Label: 4,200, 12%". */
+export function withFigures(label: string, values: readonly string[] | null | undefined): string {
+  const named = namedFigures(values)
+  return named ? `${label}: ${named}` : label
+}
+
+const escapeRegExp = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** The figures that do NOT appear in `text` as written ("4,200" is not found inside "14,200" or
+ *  "4,200.5"). With no text to look in, every figure is kept: nothing can be said to still be there. */
+export function figuresNotIn(figures: readonly string[], text: string | null | undefined): string[] {
+  if (!text) return [...figures]
+  return figures.filter(
+    (f) => !new RegExp(`(?<![0-9])(?<![0-9][.,])${escapeRegExp(f)}(?![0-9]|[.,][0-9])`).test(text),
+  )
+}
+
 export function numbersNeedSourceDetail(count: number, example?: { value: string; line: number }): string {
   const lead = `${count} ${count === 1 ? 'number needs' : 'numbers need'} a source.`
   const eg = example ? `, for example ${example.value} (line ${example.line})` : ''

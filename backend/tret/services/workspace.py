@@ -332,6 +332,7 @@ async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
             "draft_file",
             "measure_file",
             "convert_file",
+            "calculate",
             *(
                 n
                 for n in cohort_tool_names(ws_for_tools.settings if ws_for_tools else None)
@@ -438,6 +439,7 @@ async def seed_chat_harness(db: AsyncSession, workspace_id) -> None:
             "draft_file",
             "measure_file",
             "convert_file",
+            "calculate",
             *cohort_tool_names(new_ws.settings if new_ws is not None else None),
         ],
         loop_config=dict(CHAT_HARNESS_LOOP_CONFIG),

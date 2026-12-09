@@ -809,10 +809,27 @@ async def test_prepare_child_reserve_refuses_up_front(db, _settings_override):  
     workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
     ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
 
-    with pytest.raises(ToolError):
+    with pytest.raises(ToolError) as excinfo:
         await _prepare_child(ctx, "assess_risk", {}, reserve=3)
+    # Something remains (2 of 2), so the refusal says how much would fit.
+    assert "this batch has 3 tasks but only 2" in str(excinfo.value)
+    assert "at most 2 tasks" in str(excinfo.value)
 
     assert ctx.children_started == 0
+
+
+async def test_prepare_child_nothing_remaining_says_finish_the_work_here(
+    db, _settings_override  # noqa: F811
+):
+    _settings_override(max_children_per_run=2)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    ctx.children_started = 2
+
+    with pytest.raises(ToolError) as excinfo:
+        await _prepare_child(ctx, "assess_risk", {}, reserve=2)
+    assert "Finish the work here" in str(excinfo.value)
+    assert "already started 2 of its 2" in str(excinfo.value)
 
 
 async def test_prepare_child_lifetime_cap_zero_is_unlimited(
