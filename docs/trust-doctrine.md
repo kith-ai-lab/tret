@@ -78,6 +78,14 @@ data. `fetch_url` and `capture_source` report the character and word count of
 the page text they extracted in the same way, and `convert_file` reports the
 slides of a deck and the rows, columns and formulas of a workbook.
 
+In a conversation, what tools returned in earlier turns counts under the same
+rules as what they returned in this one (the last 20 turns, up to 1,000,000
+characters). The agent's own earlier replies never count, and neither do helper
+results from earlier turns, because both are model prose. A file the agent wrote
+counts only after a member has accepted that exact version as a source. Figures
+from an earlier `run_analysis` stay labelled unvetted. A helper run uses only its
+own results.
+
 A total or other derived figure is backed through `calculate`. The engine reads
 the expression as data and accepts the result only when every operand is
 already supported in the run, or is a scaling constant (100, 1000, 1,000,000,

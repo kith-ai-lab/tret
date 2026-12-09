@@ -24,6 +24,7 @@ import {
   refusalMessage,
   type SaveFileResult,
 } from '../../api/client'
+import { announcePendingSave, findSavedFile, isPendingSaveStatus, settledSaveNote } from './autosavePoll'
 import type { SaveableBlock } from './deliverables'
 import './chat-thread.css'
 
@@ -82,7 +83,12 @@ function useAutoSaved(
   messageIndex: number,
   fence?: number,
   documentId?: string,
-): ChatSavedFile | null {
+): {
+  saved: ChatSavedFile | null
+  entry: ChatSavedFile | null
+  /** Any saved file of the conversation by its finding id (a save made from another block of the same reply). */
+  byFinding: (findingId: string | undefined) => ChatSavedFile | null
+} {
   // Reads the conversation the Chat view already fetches. The queryFn is the
   // real one (not skipToken): an invalidation after a save may refetch through
   // this observer's options, and skipToken would make that refetch fail.
@@ -93,20 +99,28 @@ function useAutoSaved(
     refetchOnMount: false,
     refetchOnWindowFocus: false,
   }).data
-  if ((fence === undefined && !documentId) || !conversation) return null
-  const messages = conversation.messages ?? []
+  const messages = conversation?.messages ?? []
+  const byFinding = (findingId: string | undefined) => findSavedFile(conversation, findingId)
+  if ((fence === undefined && !documentId) || !conversation) return { saved: null, entry: null, byFinding }
   let found: ChatSavedFile | null = null
+  // The newest save of this block whatever its status: a pending one is still uploading.
+  let entry: ChatSavedFile | null = null
   for (let i = messageIndex; i < messages.length; i++) {
     if (i > messageIndex && !messages[i].continuation && messages[i].role === 'assistant') break
     for (const f of messages[i].saved_files ?? []) {
+      const mine = documentId ? f.document_id === documentId : f.message === messageIndex && f.fence === fence
+      if (mine && f.chat_save) entry = f
       if (!f.auto || f.status !== 'uploaded') continue
-      if (documentId ? f.document_id === documentId : f.message === messageIndex && f.fence === fence) found = f
+      if (mine) found = f
     }
   }
-  return found
+  return { saved: found, entry, byFinding }
 }
 
-type Note = { kind: 'ok' | 'err'; text: string } | null
+/** `pendingSave`: the note says the earlier save is still uploading; the saved-file entry
+ *  with `findingId` (the save the server answered with, which may belong to another block)
+ *  settles it. */
+type Note = { kind: 'ok' | 'err'; text: string; pendingSave?: boolean; findingId?: string } | null
 
 export function useMountedLock() {
   const lock = useRef(false)
@@ -126,6 +140,7 @@ function savedText(result: SaveFileResult): string {
 
 /** Saving identical content again writes nothing: say which save already has it. */
 export function unchangedText(result: SaveFileResult): string {
+  if (result.status === 'pending') return `Still saving ${result.filename} — it will appear in the folder shortly`
   return `Already saved as ${result.filename} — nothing has changed`
 }
 
@@ -179,7 +194,17 @@ export function SaveToFolder({
   const [message, setMessage] = useState<Note>(null)
   // The lock is a ref (not the `saving` state) so a double click cannot post twice.
   const { lock, mounted } = useMountedLock()
-  const auto = useAutoSaved(conversationId, messageIndex, fence, documentId)
+  const { saved: auto, entry, byFinding } = useAutoSaved(conversationId, messageIndex, fence, documentId)
+  // A save of this file that is still uploading (autosave, or an earlier click):
+  // no active Save button until it ends (the Chat view keeps refetching meanwhile).
+  const entryPending = !!entry && isPendingSaveStatus(entry.status)
+  let shown = message
+  // The save the note is about: the one the server named, wherever it sits in the
+  // conversation (it can belong to another block), else this block's own.
+  const awaited = message?.pendingSave ? (byFinding(message.findingId) ?? (message.findingId ? null : entry)) : null
+  // Once it has ended, say how it went instead of "still saving".
+  shown = (message?.pendingSave ? settledSaveNote(awaited) : null) ?? shown
+  const waiting = entryPending || (shown?.pendingSave ?? false)
 
   const save = async () => {
     if (lock.current) return
@@ -199,8 +224,10 @@ export function SaveToFolder({
       })
       if (!mounted.current) return
       if (result.unchanged) {
-        setMessage({ kind: 'ok', text: unchangedText(result) })
+        const stillSaving = result.status === 'pending'
+        setMessage({ kind: 'ok', text: unchangedText(result), pendingSave: stillSaving, findingId: result.finding_id })
         void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
+        if (stillSaving) announcePendingSave(conversationId)
       } else if (result.status === 'uploaded') {
         setMessage({ kind: 'ok', text: savedText(result) })
         void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
@@ -218,7 +245,7 @@ export function SaveToFolder({
   return (
     <>
       <FolderSelect s={s} />
-      {auto && !message && (
+      {auto && !shown && (
         <span className="html-preview-status ok" title={auto.path ?? undefined}>
           ✓ Saved as {auto.filename}
         </span>
@@ -229,14 +256,14 @@ export function SaveToFolder({
         <button
           type="button"
           onClick={() => void save()}
-          disabled={saving}
+          disabled={saving || waiting}
           title="Save this file into the folder, in a tret/ subfolder, as the next version (nothing is overwritten)"
         >
-          {saving ? 'Saving…' : auto ? 'Save a new version' : 'Save to folder'}
+          {saving ? 'Saving…' : waiting ? 'Saving to folder…' : auto ? 'Save a new version' : 'Save to folder'}
         </button>
       )}
-      {s.noTarget && !message && !s.chooseFolder && <span className="html-preview-status">{s.reason}</span>}
-      {message && <span className={`html-preview-status ${message.kind}`}>{message.text}</span>}
+      {s.noTarget && !shown && !s.chooseFolder && <span className="html-preview-status">{s.reason}</span>}
+      {shown && <span className={`html-preview-status ${shown.kind}`}>{shown.text}</span>}
     </>
   )
 }

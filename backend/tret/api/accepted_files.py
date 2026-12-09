@@ -3,7 +3,7 @@
 A file Tret saved to the member's folder (the `connected_write` finding a chat
 save or `propose_connected_write` creates) is marked written-by-Tret, so reads
 of it never count as evidence for the number check. A member who has checked
-such a file can accept it: `payload["accepted_as_input"] = {"by", "at"}` on that
+such a file can accept it: `payload["accepted_as_input"] = {"by", "at", "sha256"}` on that
 finding, which `engine/tools.py::_written_by_tret` honours in every later
 session of the workspace, so its figures count as evidence and `import_table`
 (which `_written_by_tret` gates) can load it as a dataset. Un-accepting sets the
@@ -108,7 +108,12 @@ async def accept_file(
         raise HTTPException(409, "Only a file that was saved to the folder can be used as a source")
     who = user.email or str(user.id)
     at = datetime.now(timezone.utc).isoformat()
-    payload["accepted_as_input"] = {"by": who, "at": at}
+    # The version accepted: the hash of the bytes Tret saved. Earlier turns' reads of
+    # this file count as evidence only when they read this version
+    # (`engine/earlier_evidence.py`); an acceptance with no hash (an older one)
+    # backs no earlier read.
+    version = upload.get("sha256") or payload.get("content_sha256")
+    payload["accepted_as_input"] = {"by": who, "at": at, **({"sha256": version} if version else {})}
     _record(payload, "accept", who, at)
     f.payload = payload  # a new dict, so the JSONB change is detected
     await db.commit()

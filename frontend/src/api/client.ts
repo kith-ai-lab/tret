@@ -1797,6 +1797,8 @@ export interface ChatSavedFile {
   audit_filename: string | null
   /** Cohort autosave: saved without a click, as the next version of its name. */
   auto?: boolean
+  /** A save made from the chat (autosave or a click), not an agent's proposal awaiting approval. */
+  chat_save?: boolean
   /** The reply's first message and the block's index among all its fences. */
   message?: number | null
   fence?: number | null

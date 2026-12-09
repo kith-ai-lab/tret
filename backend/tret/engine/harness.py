@@ -138,10 +138,15 @@ from tret.services.transcript import (
     REPEATED_CALL_KEY,
 )
 from tret.engine.degenerate import DegenerateDetector, strip_degenerate_tail
+from tret.engine.earlier_evidence import load_earlier_results
 from tret.engine.grounding import (
     CALCULATE_TOOL,
     CALCULATED_META_KEY,
+    DOCUMENT_META_KEY,
     MEASURED_META_KEY,
+    REREAD_TOOLS,
+    EarlierResult,
+    EarlierResults,
     evidence_numbers,
     grounding_nudge_message,
     run_drafted_file,
@@ -432,12 +437,15 @@ def _unvetted_figures(
     unsupported_all: list[str],
     exclude_document_ids: set[str] | None = None,
     drafted_file: bool = False,
+    earlier_results: list[EarlierResult] | None = None,
 ) -> list[str]:
     """Reply figures supported ONLY by `run_analysis` results: unsupported when
     those results are removed from the evidence, but supported with them.
     `unsupported_all` is the unsupported list computed with everything in."""
     without = _evidence_without_analysis(messages)
-    if without is messages:
+    # An earlier turn's `run_analysis` result is just as unvetted as this run's.
+    earlier_without = EarlierResults(r for r in (earlier_results or ()) if r.name != "run_analysis")
+    if without is messages and len(earlier_without) == len(earlier_results or ()):
         return []
     unsupported_without = unsupported_numbers(
         final_text,
@@ -447,11 +455,59 @@ def _unvetted_figures(
             task_input=task_input,
             retrieved=retrieved,
             exclude_document_ids=exclude_document_ids,
+            earlier_results=earlier_without,
         ),
         drafted_file=drafted_file,
     )
     still_unsupported = set(unsupported_all)
     return [n for n in unsupported_without if n not in still_unsupported]
+
+
+async def _earlier_turn_results(db, run, ctx) -> EarlierResults:
+    """The earlier turns' tool results of this conversation for the number check
+    (`engine/earlier_evidence.py`), loaded once per run. Never fails the run: on any
+    error the check simply runs without them, as it did before. A run with no
+    conversation never touches the session."""
+    workspace_id = getattr(ctx, "workspace_id", None)
+    if run.conversation_id is None or workspace_id is None or run.parent_run_id is not None:
+        return EarlierResults()
+    try:
+        # A savepoint, so a failed statement rolls back to here instead of
+        # aborting the run's transaction (Postgres).
+        async with db.begin_nested():
+            return await load_earlier_results(db, run, workspace_id=workspace_id)
+    except Exception:  # noqa: BLE001 - grounding must not fail the run over a lookup
+        log.warning("earlier-turn evidence lookup failed for run %s", run.id, exc_info=True)
+        return EarlierResults()
+
+
+def _figures_from_earlier_turns(
+    final_text: str,
+    *,
+    system: str,
+    messages: list[Msg],
+    task_input: dict,
+    retrieved: list[dict],
+    exclude_document_ids: set[str] | None,
+    drafted_file: bool,
+    earlier_results: list[EarlierResult],
+) -> list[str]:
+    """Reply figures supported ONLY by earlier turns' tool results: unsupported
+    once those are left out, supported with them. Recorded on `run.grounding` so
+    it is visible which figures rest on what an earlier turn read."""
+    if not earlier_results:
+        return []
+    return unsupported_numbers(
+        final_text,
+        evidence_numbers(
+            system=system,
+            messages=messages,
+            task_input=task_input,
+            retrieved=retrieved,
+            exclude_document_ids=exclude_document_ids,
+        ),
+        drafted_file=drafted_file,
+    )
 
 
 def _html_check_module():
@@ -2361,6 +2417,9 @@ class HarnessEngine:
         # flag: `run.grounding["flagged"]` (what the chat badge names; a second
         # attempt can flag figures the first draft did not).
         grounding_flagged: list[str] = []
+        # The earlier turns' tool results for the number check: loaded at the run's
+        # first check and kept, since they cannot change while the run goes on.
+        earlier_results: EarlierResults | None = None
         # False until the loop evaluates its first not-tool-calls turn; see
         # that turn's own comment for what this guards in the fallback below.
         grounding_final_reply_blank = False
@@ -3230,14 +3289,27 @@ class HarnessEngine:
                         # numbers` excludes exactly that entry, so the reply
                         # is never checked against itself.
                         generated_ids = await _generated_document_ids(db, ctx)
+                        # Loaded once, at the first check: what earlier turns read does
+                        # not change during this run (a source read again in a repair
+                        # round arrives as this run's own result), and what they add to
+                        # the evidence is memoised on the list for the later checks.
+                        if earlier_results is None:
+                            earlier_results = await _earlier_turn_results(db, run, ctx)
                         evidence_system = system.replace(member_edits_text, "", 1) if member_edits_text else system
-                        evidence = evidence_numbers(
+                        evidence_args = dict(
                             system=evidence_system,
                             messages=messages,
                             task_input=run.task_input,
                             retrieved=ctx.retrieved_values,
                             exclude_document_ids=generated_ids,
+                            earlier_results=earlier_results,
                         )
+                        if earlier_results and not earlier_results.memo:
+                            # Extracting figures from up to a million characters is
+                            # pure CPU on data already in hand: off the event loop.
+                            evidence = await asyncio.to_thread(evidence_numbers, **evidence_args)
+                        else:
+                            evidence = evidence_numbers(**evidence_args)
                         drafted_file = run_drafted_file(messages)
                         unsupported = unsupported_numbers(final_text, evidence, drafted_file=drafted_file)
                         if unsupported:
@@ -3269,6 +3341,11 @@ class HarnessEngine:
                                             ),
                                             can_calculate=any(
                                                 s.name == CALCULATE_TOOL for s in tool_specs
+                                            ),
+                                            can_reread=bool(
+                                                run.conversation_id is not None
+                                                and earlier_results
+                                                and any(s.name in REREAD_TOOLS for s in tool_specs)
                                             ),
                                         ),
                                         meta={
@@ -3303,7 +3380,24 @@ class HarnessEngine:
                                 unsupported_all=unsupported,
                                 exclude_document_ids=generated_ids,
                                 drafted_file=drafted_file,
+                                earlier_results=earlier_results,
                             ),
+                            # Figures that rest only on what an earlier turn of this
+                            # conversation read (a source read once, used again).
+                            "from_earlier_turns": [
+                                n
+                                for n in _figures_from_earlier_turns(
+                                    final_text,
+                                    system=evidence_system,
+                                    messages=messages,
+                                    task_input=run.task_input,
+                                    retrieved=ctx.retrieved_values,
+                                    exclude_document_ids=generated_ids,
+                                    drafted_file=drafted_file,
+                                    earlier_results=earlier_results,
+                                )
+                                if n not in unsupported
+                            ],
                             "first_unsupported": grounding_first_unsupported or [],
                             "flagged": list(grounding_flagged),
                             "skipped_code_blocks": skipped_code_blocks(final_text),
@@ -3514,6 +3608,9 @@ class HarnessEngine:
                 if not is_error and ctx.tool_meta.get(CALCULATED_META_KEY):
                     # What `calculate` worked out (grounding.py reads only this).
                     meta[CALCULATED_META_KEY] = dict(ctx.tool_meta[CALCULATED_META_KEY])
+                if not is_error and ctx.tool_meta.get(DOCUMENT_META_KEY):
+                    # Which document a read tool read (the next turn's number check).
+                    meta[DOCUMENT_META_KEY] = str(ctx.tool_meta[DOCUMENT_META_KEY])
                 ctx.tool_meta = {}
                 if repeated:
                     meta[REPEATED_CALL_KEY] = repeated

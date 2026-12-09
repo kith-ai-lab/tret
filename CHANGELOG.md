@@ -699,6 +699,16 @@ for what to check on an existing install.
 
 ### Fixed
 
+- **The number check counts sources read earlier in the conversation.** Tool results from earlier
+  turns of the same conversation (up to 20 turns, 1,000,000 characters) are evidence under the
+  same rules as results from the current turn. The agent's own earlier replies still never count,
+  and neither do helper results from earlier turns. A file Tret wrote counts only once a member
+  has accepted that exact version as a source. `run.grounding.from_earlier_turns` lists the
+  figures backed this way, and the rewrite request now allows reading such a source again.
+  Figures a helper's own check flagged are no longer evidence for its parent.
+- **Autosave status keeps up.** After a reply the chat keeps checking every 10 seconds, for up to
+  two minutes, while a save is still uploading, and a manual Save during that time says "Still
+  saving" instead of "Already saved". A chat save with no result after two minutes shows as failed.
 - **Helpers: the agent is told its limits and plans to fit.** The `delegate_parallel` and
   `spawn_subagent` descriptions state the run's limits (tasks per call, delegated runs per run),
   refusals say how many remain and what to do next, and each result reports how many are left.

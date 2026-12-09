@@ -113,6 +113,24 @@ async def test_a_save_still_in_progress_counts_as_saved(env, conn, graph):
     assert _mains(graph) == ["plan-v1.md"]
 
 
+async def test_a_pending_save_that_then_fails_does_not_block_the_next_manual_save(env, conn, graph):
+    d = await _first_draft(env)
+    await _save(env, message=1, document_id=d.id)
+    finding = (await env.db.execute(select(Finding))).scalars().one()
+    finding.payload = {**finding.payload, "upload": None}  # still uploading
+    await env.db.flush()
+    pending = await _save(env, message=1, document_id=d.id)
+    assert pending["unchanged"] is True and pending["status"] == "pending"
+    # The earlier upload then fails: a failed save is not a save, so the next click writes normally.
+    finding.payload = {**finding.payload, "upload": {"status": "failed", "error": "boom"}}
+    await env.db.flush()
+    retry = await _save(env, message=1, document_id=d.id)
+    assert retry["unchanged"] is False and retry["status"] == "uploaded"
+    assert retry["finding_id"] != pending["finding_id"]
+    assert retry["filename"] == "plan-v1.md"  # the failed save took no version
+    assert _mains(graph)[-1] == "plan-v1.md"
+
+
 async def test_autosave_of_the_same_reply_after_a_manual_save_writes_nothing(env, conn, graph):
     conv_id = env.conv.id
     await _turn(env, "Done.", drafts=[("plan.md", "# Plan\nbody", "create")])

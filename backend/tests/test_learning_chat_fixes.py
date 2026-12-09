@@ -76,3 +76,30 @@ def test_saved_file_status_values():
     assert _saved_file(_finding("rejected", None))["status"] == "rejected"
     assert _saved_file(_finding("uploaded", {"status": "uploaded", "path": "x"}))["status"] == "uploaded"
     assert _saved_file(_finding("approved", {"status": "failed", "error": "boom"}))["status"] == "failed"
+
+
+def _aged_save(seconds: float, *, saved_from="chat_save", upload=None, status="draft"):
+    f = _finding(status, upload)
+    f.payload = {**f.payload, **({"saved_from": saved_from} if saved_from else {})}
+    f.created_at = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    return f
+
+
+def test_a_chat_save_nobody_decided_is_pending_until_the_window_passes_then_failed():
+    from tret.api.chat_files import SAVE_IN_PROGRESS_SECONDS
+
+    assert _saved_file(_aged_save(SAVE_IN_PROGRESS_SECONDS - 10))["status"] == "pending_approval"
+    assert _saved_file(_aged_save(SAVE_IN_PROGRESS_SECONDS + 10))["status"] == "failed"
+    # an outcome, once there, still decides
+    assert _saved_file(_aged_save(10_000, upload={"status": "uploaded", "path": "x"}))["status"] == "uploaded"
+    assert _saved_file(_aged_save(10_000, status="rejected"))["status"] == "rejected"
+
+
+def test_an_agent_proposal_awaiting_approval_stays_pending_however_old():
+    old = _aged_save(7 * 24 * 3600, saved_from=None)
+    assert _saved_file(old)["status"] == "pending_approval"
+    assert _saved_file(old)["chat_save"] is False
+
+
+def test_the_saved_file_says_whether_it_is_a_chat_save():
+    assert _saved_file(_aged_save(5))["chat_save"] is True

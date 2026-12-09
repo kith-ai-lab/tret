@@ -32,6 +32,8 @@ import bisect
 import itertools
 import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import NamedTuple
 
@@ -572,8 +574,81 @@ def _call_arguments_by_id(messages: list[Msg]) -> dict[str, str]:
 # that cross-row arithmetic may support (R2).
 _TOTALS_ROW_RE = re.compile(r"total|subtotal|sum|overall|all companies|portfolio", re.I)
 
+# Tools whose result is another model run's output (a delegated specialist task,
+# a sub-agent, a parallel batch of either). One list, shared by the number check
+# (a child's flagged figures are not evidence; an earlier turn's delegation
+# results are never loaded) and anything else that must tell them apart.
+DELEGATION_TOOLS = frozenset({"run_harness_task", "delegate_parallel", "spawn_subagent"})
+
+# What a delegated child's `grounding` object lists as figures it could NOT back.
+_CHILD_UNSUPPORTED_KEYS = ("unsupported", "unsupported_detail", "first_unsupported", "flagged")
+
+
+def _without_child_unsupported(content: str) -> str:
+    """A delegation result with the figures its child's grounding check flagged left
+    out (`grounding.unsupported` and its siblings, wherever a `grounding` object sits
+    in the JSON). The rest of the result is untouched. Text that is not JSON, or has
+    no such object, comes back as it was."""
+    if '"grounding"' not in content:
+        return content
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return content
+
+    def strip(node):
+        if isinstance(node, dict):
+            return {
+                k: (
+                    {gk: gv for gk, gv in v.items() if gk not in _CHILD_UNSUPPORTED_KEYS}
+                    if k == "grounding" and isinstance(v, dict)
+                    else strip(v)
+                )
+                for k, v in node.items()
+            }
+        if isinstance(node, list):
+            return [strip(v) for v in node]
+        return node
+
+    return json.dumps(strip(data), ensure_ascii=False)
+
+
 # First line of a read of a document Tret itself wrote: never evidence.
 GENERATED_MARKER = "[tret:generated — written by Tret in this workspace; not evidence]"
+
+@dataclass(frozen=True)
+class EarlierResult:
+    """One tool RESULT from an earlier turn of the same conversation, as stored on
+    that turn's run (`engine/earlier_evidence.py` loads them; this module never
+    touches the database). Never an assistant message and never a call's
+    arguments as evidence: `arguments` is kept only so the result's echoed call
+    numbers can be subtracted, exactly as for this run's own results.
+
+    `excluded` is decided by the loader, NOW. The accepted / un-accepted
+    re-evaluation applies only to `read_document` and `read_connected_file` reads:
+    the result is a read of a file Tret wrote that no member has accepted as a
+    source (a read that was marked `GENERATED_MARKER` then but whose file has since
+    been accepted is not excluded; one that was unmarked then but whose file is no
+    longer accepted is). Every other result keeps what it was.
+    `evidence_numbers` applies the rest (measured figures, `calculate`, echoed
+    arguments) under the same rules as an in-run result."""
+
+    name: str
+    content: str
+    arguments: dict = field(default_factory=dict)
+    meta: dict = field(default_factory=dict)
+    excluded: bool = False
+
+
+class EarlierResults(list):
+    """A list of `EarlierResult` that remembers what `evidence_numbers` made of it,
+    so the repair rounds of one run do not extract the same earlier text again.
+    Only a cache: the evidence is the same with a plain list."""
+
+    def __init__(self, items=()):
+        super().__init__(items)
+        self.memo: dict = {}
+
 
 # What `draft_file`, `measure_file` and `convert_file` measure about a file. The
 # ENGINE-side tool computes the figures and hands them to the harness on
@@ -600,6 +675,10 @@ MEASURING_TOOLS = frozenset({"draft_file", "measure_file", "convert_file"}) | PA
 # the result to the evidence when the operands justify it (`_calculated_result`).
 CALCULATE_TOOL = "calculate"
 CALCULATED_META_KEY = "calculated"
+# The id of the document a `read_document` / `read_connected_file` read, put on the
+# result message by the engine so a later turn knows which file it was (the loader of
+# earlier turns' results, `engine/earlier_evidence.py`) without parsing result text.
+DOCUMENT_META_KEY = "document_id"
 # Neutral constants (a hundred, a thousand, a million, 1 to 12) may only scale a
 # supported figure: see `calculator.NEUTRAL_CONSTANTS`.
 # Tools whose success means the run wrote a file of its own.
@@ -682,6 +761,7 @@ def evidence_numbers(
     task_input: dict,
     retrieved: list[dict] | None = None,
     exclude_document_ids: set[str] | None = None,
+    earlier_results: Sequence[EarlierResult] | None = None,
 ) -> set[str]:
     """Every number the model could honestly have gotten from this run.
 
@@ -727,6 +807,12 @@ def evidence_numbers(
     turn would let a fabrication launder itself across turns instead of
     across rewrites.
 
+    `earlier_results` (`EarlierResult`, oldest first) are the tool RESULTS of
+    earlier turns of the same conversation, put through the same rules as this
+    run's own (measured figures, `calculate` meta, echoed arguments subtracted;
+    the loader has already marked reads of files Tret wrote and nobody accepted as
+    `excluded`). Earlier assistant text and call arguments never count.
+
     Documents the model wrote itself are not evidence either (M4): the
     content of a `draft_file` call, and a `read_document` of a document in
     `exclude_document_ids` (the run's `source_kind="generated"` documents; the
@@ -763,44 +849,81 @@ def evidence_numbers(
     for entry in retrieved or []:
         add(str(entry.get("value", "")))
 
+    def absorb_tool(name: str, args: dict, content: str, meta: dict, call_json: str | None, excluded: bool) -> None:
+        nonlocal measured
+        if name in MEASURING_TOOLS:
+            # The engine's own measurement of a file (bytes, characters,
+            # words, rows) or of a fetched page's text, read from structured
+            # meta on a SUCCESS result only; never the result text, the
+            # file's content or the model's arguments. Deliberately NOT
+            # reduced by the call's argument numbers: a measured 4,120 that
+            # also happens to appear inside the drafted text is still a true
+            # measurement.
+            if not meta.get("error"):
+                for value in meta.get(MEASURED_META_KEY) or ():
+                    measured |= extract_numbers(str(value), lenient=True)
+            if name not in PAGE_READING_TOOLS:
+                return
+        if name == CALCULATE_TOOL:
+            # Never through its text. Its result is evidence only when the
+            # structured operands are themselves backed by what came before.
+            if not meta.get("error"):
+                result = _calculated_result(meta.get(CALCULATED_META_KEY), numbers)
+                if result is not None:
+                    numbers.add(result)
+            return
+        if excluded:
+            return
+        content = _without_measured_lines(content) if name in PAGE_READING_TOOLS else content
+        if name in DELEGATION_TOOLS:
+            content = _without_child_unsupported(content)
+        result_numbers = extract_numbers(content, lenient=True)
+        result_dates = extract_dates(content)
+        if call_json:
+            result_numbers -= extract_numbers(call_json, lenient=True)
+            result_dates -= extract_dates(call_json)
+        numbers.update(result_numbers)
+        dates.update(result_dates)
+
+    # Tool results of earlier turns of this conversation, oldest first (the
+    # caller's order), under the same rules as this run's own. They go in before
+    # this run's messages, so a `calculate` here sees the same pool it did then
+    # (plus what is known now) and one in this run sees them.
+    if earlier_results:
+        # What the earlier results add depends only on the pool they start from
+        # (a `calculate` is checked against it), so it is computed once per pool
+        # and reused by the next check of the same run when `earlier_results` is an
+        # `EarlierResults` (which carries the memo); behaviour is the same without.
+        memo = getattr(earlier_results, "memo", None)
+        key = (frozenset(numbers), frozenset(dates))
+        cached = memo.get(key) if memo is not None else None
+        if cached is None:
+            start_numbers, start_dates, start_measured = set(numbers), set(dates), set(measured)
+            for earlier in earlier_results:
+                absorb_tool(
+                    earlier.name,
+                    earlier.arguments,
+                    earlier.content,
+                    earlier.meta,
+                    json.dumps(earlier.arguments, default=str) if earlier.arguments else None,
+                    earlier.excluded,
+                )
+            cached = (numbers - start_numbers, dates - start_dates, measured - start_measured)
+            if memo is not None:
+                memo[key] = cached
+        else:
+            numbers |= cached[0]
+            dates |= cached[1]
+            measured |= cached[2]
+
     for msg in messages:
         meta = msg.meta or {}
         if msg.role == "tool":
             name, args = calls.get(msg.tool_call_id, ("", {}))
-            if name in MEASURING_TOOLS:
-                # The engine's own measurement of a file (bytes, characters,
-                # words, rows) or of a fetched page's text, read from structured
-                # meta on a SUCCESS result only; never the result text, the
-                # file's content or the model's arguments. Deliberately NOT
-                # reduced by the call's argument numbers: a measured 4,120 that
-                # also happens to appear inside the drafted text is still a true
-                # measurement.
-                if not meta.get("error"):
-                    for value in meta.get(MEASURED_META_KEY) or ():
-                        measured |= extract_numbers(str(value), lenient=True)
-                if name not in PAGE_READING_TOOLS:
-                    continue
-            if name == CALCULATE_TOOL:
-                # Never through its text. Its result is evidence only when the
-                # structured operands are themselves backed by what came before.
-                if not meta.get("error"):
-                    result = _calculated_result(meta.get(CALCULATED_META_KEY), numbers)
-                    if result is not None:
-                        numbers.add(result)
-                continue
-            if (msg.content or "").lstrip().startswith(GENERATED_MARKER):
-                continue
-            if name == "read_document" and str(args.get("document_id", "")).lower() in generated_ids:
-                continue
-            content = _without_measured_lines(msg.content or "") if name in PAGE_READING_TOOLS else msg.content or ""
-            result_numbers = extract_numbers(content, lenient=True)
-            result_dates = extract_dates(content)
-            call_json = call_args.get(msg.tool_call_id)
-            if call_json:
-                result_numbers -= extract_numbers(call_json, lenient=True)
-                result_dates -= extract_dates(call_json)
-            numbers |= result_numbers
-            dates |= result_dates
+            excluded = (msg.content or "").lstrip().startswith(GENERATED_MARKER) or (
+                name == "read_document" and str(args.get("document_id", "")).lower() in generated_ids
+            )
+            absorb_tool(name, args, msg.content or "", meta, call_args.get(msg.tool_call_id), excluded)
         elif msg.role == "user":
             if meta.get(ENGINE_NUDGE_KEY) is not None or meta.get("budget_line"):
                 continue
@@ -1032,8 +1155,15 @@ def unsupported_numbers(reply: str, evidence: set[str], *, drafted_file: bool = 
     return [d["value"] for d in unsupported_details(reply, evidence, drafted_file=drafted_file)]
 
 
+REREAD_TOOLS = ("read_document", "read_connected_file")
+
+
 def grounding_nudge_message(
-    unsupported: list[str], *, can_measure_file: bool = False, can_calculate: bool = False
+    unsupported: list[str],
+    *,
+    can_measure_file: bool = False,
+    can_calculate: bool = False,
+    can_reread: bool = False,
 ) -> str:
     """The message appended to the conversation when a reply cites numbers
     nothing in the run backs up — same shape as the other structural nudges
@@ -1048,7 +1178,12 @@ def grounding_nudge_message(
     fetched in this run (`can_measure_file`: `measure_file` reports it exactly; a
     fetched page's length is already in the `fetch_url` result), and a total or
     other figure worked out from retrieved ones (`can_calculate`: `calculate`).
-    Everything else keeps the original rule.
+    Everything else keeps the original rule, except where the run can read a
+    source again (`can_reread`: `read_document` / `read_connected_file` are
+    offered, and the repair round does keep its tools and re-collects the evidence
+    from the new results): the figure may come from a file read in an EARLIER turn
+    of this conversation, whose result is not in this turn's data, so the model is
+    told to read that source again and not to search for new ones.
     """
     first = []
     if can_measure_file:
@@ -1070,14 +1205,30 @@ def grounding_nudge_message(
             "If a flagged figure is a total or other calculation from retrieved figures, compute "
             "it with `calculate` and show the working in your reply; do not withdraw it."
         )
+    if can_reread:
+        rest = (
+            " For every other figure, the data retrieved in this conversation is above. If a "
+            "flagged figure comes from a document, connected file or page you read earlier and it "
+            "is not in this turn's data, read that source again (`read_document` or "
+            "`read_connected_file`; for a long file read the part that holds the figure with "
+            "`offset` and `limit`) and then state the figure. Do not search for new sources to "
+            "justify a figure. For a value that no source read in this conversation contains, say "
+            "plainly that it is not available, and file a data request if the task needs it. Then "
+            "rewrite your reply using only values retrieved or given by the user."
+        )
+    else:
+        rest = (
+            " For every other figure, the data already retrieved for this turn is in the "
+            "conversation above — do not call a tool again to look for it. Rewrite your reply "
+            "using only values already retrieved or given by the user. For any value that was "
+            "not retrieved, say plainly that it is not available, and file a data request if the "
+            "task needs it."
+        )
     return (
         "Grounding check: these figures appear in none of the data retrieved in this run "
         f"and nowhere in the conversation: {', '.join(unsupported)}. "
         + " ".join(first)
-        + " For every other figure, the data already retrieved for this turn is in the "
-        "conversation above — do not call a tool again to look for it. Rewrite your reply using "
-        "only values already retrieved or given by the user. For any value that was not "
-        "retrieved, say plainly that it is not available, and file a data request if the task "
-        "needs it. The rewrite must still answer the user's question in full, not just drop the "
+        + rest
+        + " The rewrite must still answer the user's question in full, not just drop the "
         "unsupported figures."
     )

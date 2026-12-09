@@ -58,6 +58,7 @@ import {
   formatCostSigned,
   formatTokens,
 } from '../components/shared/format'
+import { SAVE_PENDING_EVENT, UNCONDITIONAL_STEPS, hasPendingSave, nextAutosaveCheck } from '../components/chat/autosavePoll'
 import { LiveFootprint } from '../components/shared/LiveFootprint'
 import { MarkdownDoc } from '../components/shared/MarkdownDoc'
 import { RoutingBadge, shortModelName } from '../components/shared/RoutingBadge'
@@ -101,9 +102,6 @@ const EXAMPLE_PROMPTS = [
 ]
 
 /** `active_run_id` from a 409 "reply still in progress" refusal, else null. */
-/** Cohort: when to refetch the conversation after a reply lands, to pick up files
- *  the server autosaved after the turn ended. */
-const AUTOSAVE_REFETCH_DELAYS_MS = [4000, 12000]
 const SUMMARY_PANEL_STORAGE_KEY = 'tret.chat.summaryPanel'
 
 function activeRunIdOf409(error: unknown): string | null {
@@ -329,7 +327,8 @@ export function Chat() {
       return !open
     })
   // Set the moment a turn's reply lands (cohort); drives the late refetches below.
-  const [settled, setSettled] = useState<{ conversationId: string } | null>(null)
+  // `step` is where the check schedule starts (0 = after a turn; 2 = a save is still uploading).
+  const [settled, setSettled] = useState<{ conversationId: string; step: number } | null>(null)
 
   // While a turn is in flight, poll the conversation until the assistant
   // message for that run is appended server-side. Manual interval (not
@@ -350,7 +349,7 @@ export function Chat() {
     )
     if (landed) {
       setPending(null)
-      if (cohort) setSettled({ conversationId: pending.conversationId })
+      if (cohort) setSettled({ conversationId: pending.conversationId, step: 0 })
       queryClient.invalidateQueries({ queryKey: ['conversations'] })
       queryClient.invalidateQueries({ queryKey: ['runs'] })
     }
@@ -358,16 +357,43 @@ export function Chat() {
 
   // Cohort autosave runs on the server just after a turn ends, so its saved-file
   // chips only appear on a later refetch: look again ~4 s and ~12 s after the
-  // reply landed. Timers are cancelled on unmount or when the session changes.
+  // reply landed, then every 10 s while a save is still pending (see
+  // autosavePoll.ts), for 2 minutes at most. Timers are cancelled on unmount or
+  // when the session changes.
   useEffect(() => {
     if (!settled || settled.conversationId !== selectedId) return
-    const timers = AUTOSAVE_REFETCH_DELAYS_MS.map((ms) =>
-      window.setTimeout(() => {
-        void queryClient.invalidateQueries({ queryKey: ['conversation', settled.conversationId] })
-      }, ms),
-    )
-    return () => timers.forEach((t) => window.clearTimeout(t))
+    const key = ['conversation', settled.conversationId]
+    let cancelled = false
+    let timer: number | undefined
+    let step = settled.step
+    let elapsedMs = 0
+    const schedule = (hasPending: boolean) => {
+      const delay = nextAutosaveCheck({ step, elapsedMs, hasPending })
+      if (delay === null) return
+      timer = window.setTimeout(async () => {
+        await queryClient.invalidateQueries({ queryKey: key })
+        if (cancelled) return
+        step += 1
+        elapsedMs += delay
+        schedule(hasPendingSave(queryClient.getQueryData<ConversationDetail>(key)))
+      }, delay)
+    }
+    schedule(true)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [settled, selectedId, queryClient])
+
+  // A save answered "still saving" asks for the checks to start again.
+  useEffect(() => {
+    const onPending = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail
+      if (id) setSettled({ conversationId: id, step: UNCONDITIONAL_STEPS })
+    }
+    window.addEventListener(SAVE_PENDING_EVENT, onPending)
+    return () => window.removeEventListener(SAVE_PENDING_EVENT, onPending)
+  }, [])
 
   // Resume after a reload (or after returning to a conversation whose reply is
   // still being generated): the server reports its live run, so re-subscribe.
