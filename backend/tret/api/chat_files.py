@@ -39,6 +39,7 @@ import hashlib
 import logging
 import re
 import uuid
+from datetime import timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -63,7 +64,7 @@ from tret.api.workspace import (
 )
 from tret.config import get_settings
 from tret.db.engine import get_db, get_session_factory
-from tret.db.models import Conversation, Document, Finding, Project, Run, User, Workspace, WorkspaceMember
+from tret.db.models import Conversation, Document, Finding, Project, Run, User, Workspace, WorkspaceMember, utcnow
 from tret.engine.tools import MAX_CONNECTED_WRITE_CONTENT_BYTES
 from tret.services import connections as connections_service
 from tret.services import working_files
@@ -448,6 +449,88 @@ async def _earlier_saves(db: AsyncSession, conv: Conversation) -> list[str]:
     return names
 
 
+# A save whose upload has not been decided counts as a save only this long: a process
+# that died between committing the finding and deciding it must not block every retry.
+SAVE_IN_PROGRESS_SECONDS = 120
+
+
+def _same_destination(payload: dict, target: connections_service.WriteTarget, kind: str) -> bool:
+    """The earlier save went to the same connection folder: slug, path, kind and,
+    for a session folder, the drive and item it resolved to."""
+    if payload.get("target_slug") != target.slug or payload.get("target_path") != target.path:
+        return False
+    if payload.get("target_kind", kind) != kind:
+        return False
+    resolved = payload.get("target_resolved") or {}
+    return resolved.get("drive_id", target.drive_id) == target.drive_id and resolved.get("item_id", target.item_id) == target.item_id
+
+
+def _recent(finding: Finding) -> bool:
+    created = finding.created_at
+    if created is None:
+        return True
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return (utcnow() - created).total_seconds() < SAVE_IN_PROGRESS_SECONDS
+
+
+async def _latest_save(
+    db: AsyncSession,
+    conv: Conversation,
+    filename: str,
+    target: connections_service.WriteTarget,
+    kind: str,
+) -> Finding | None:
+    """The newest earlier chat save of this file in `conv` to the same folder
+    (`target`): the same name (a version of the same stem and extension). A save
+    whose upload failed, or that was rejected, is not a save; one with no upload
+    status yet counts only while it is recent (`SAVE_IN_PROGRESS_SECONDS`). The
+    caller compares it only when it is of the same drafted document too: a
+    different draft's bytes are never "unchanged"."""
+    key = _version_key(filename)
+    rows = (
+        await db.execute(
+            select(Finding)
+            .join(Run, Run.id == Finding.run_id)
+            .where(Run.conversation_id == conv.id, Finding.schema_slug == "connected_write")
+            .order_by(Finding.created_at.desc())
+        )
+    ).scalars()
+    for f in rows:
+        payload = f.payload or {}
+        if payload.get("saved_from") != "chat_save" or not payload.get("filename"):
+            continue
+        status = (payload.get("upload") or {}).get("status")
+        if f.status == "rejected" or status not in (None, "uploaded"):
+            continue
+        if status is None and not _recent(f):
+            continue
+        if _version_key(str(payload["filename"])) != key or not _same_destination(payload, target, kind):
+            continue
+        return f
+    return None
+
+
+def _unchanged_result(finding: Finding) -> dict:
+    """`write_block`'s result for a save that would repeat the latest one byte for byte."""
+    payload = finding.payload or {}
+    upload = payload.get("upload") or {}
+    audit = payload.get("audit") or {}
+    name = str(payload["filename"])
+    return {
+        "finding_id": str(finding.id),
+        "status": "uploaded" if upload.get("status") == "uploaded" else "pending",
+        "filename": (upload.get("path") or "").rpartition("/")[2] or name,
+        "requested_filename": name,
+        "path": upload.get("path"),
+        "web_url": upload.get("web_url"),
+        "sha256": upload.get("sha256") or payload.get("content_sha256"),
+        "audit_filename": audit.get("filename") if audit and not audit.get("error") else None,
+        "error": None,
+        "unchanged": True,
+    }
+
+
 async def write_block(
     db: AsyncSession,
     *,
@@ -484,6 +567,14 @@ async def write_block(
 
     sha = hashlib.sha256(data).hexdigest()
     async with _conversation_save_lock(conv.id):
+        # Saving the same bytes again is not a new version: answer with the save that has them.
+        latest = await _latest_save(db, conv, filename, target, kind)
+        if (
+            latest is not None
+            and (latest.payload or {}).get("content_sha256") == sha
+            and str((latest.payload or {}).get("document_id") or "") == str(document_id or "")
+        ):
+            return _unchanged_result(latest)
         safe_name = versioned_name(filename, await _earlier_saves(db, conv)) if version else filename
         finding = _chat_save_finding(
             conv=conv, run=run, target=target, kind=kind, safe_name=safe_name, content=content,
@@ -517,6 +608,7 @@ async def write_block(
         "sha256": upload.get("sha256") or sha,
         "audit_filename": audit.get("filename") if audit and not audit.get("error") else None,
         "error": upload.get("error"),
+        "unchanged": False,
     }
 
 

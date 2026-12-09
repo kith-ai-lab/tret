@@ -35,6 +35,7 @@ import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import NamedTuple
 
+from tret.engine.calculator import is_neutral_operand, result_depends_on_operands
 from tret.providers.base import Msg
 from tret.services.transcript import ENGINE_NUDGE_KEY
 
@@ -319,6 +320,7 @@ class EvidenceSet(set):
 
 _MEASURE_NOUNS = (
     r"characters?|chars?|bytes?|KB|MB|words?|lines?|rows?|columns?|headings?|tables?|sections?"
+    r"|formulas?|cells?|slides?"
 )
 _MEASURE_AFTER_RE = re.compile(rf"(?:[ \t]+|-)(?:{_MEASURE_NOUNS})\b", re.IGNORECASE)
 _MEASURE_BEFORE_RE = re.compile(
@@ -585,7 +587,21 @@ MEASURED_LINE_PREFIX = "Tret measured: "
 MEASURED_META_KEY = "measured"
 # `convert_file` writes a file too (an Office copy of a draft): its size is a
 # measurement, and the copy is as much Tret's own writing as the draft was.
-MEASURING_TOOLS = frozenset({"draft_file", "measure_file", "convert_file"})
+# `fetch_url` and `capture_source` measure the extracted text of a page they
+# fetched (`PAGE_READING_TOOLS`); unlike the file tools, their result text IS
+# evidence (it is the page), so it still enters the pool, minus the engine's own
+# `Tret measured:` line (`_without_measured_lines`).
+PAGE_READING_TOOLS = frozenset({"fetch_url", "capture_source"})
+MEASURING_TOOLS = frozenset({"draft_file", "measure_file", "convert_file"}) | PAGE_READING_TOOLS
+
+# The `calculate` tool: pure arithmetic over figures the model already has. It
+# hands over `RunContext.tool_meta["calculated"] = {"operands": [literal, ...],
+# "result": "..."}`; grounding reads ONLY that (never the result text) and adds
+# the result to the evidence when the operands justify it (`_calculated_result`).
+CALCULATE_TOOL = "calculate"
+CALCULATED_META_KEY = "calculated"
+# Neutral constants (a hundred, a thousand, a million, 1 to 12) may only scale a
+# supported figure: see `calculator.NEUTRAL_CONSTANTS`.
 # Tools whose success means the run wrote a file of its own.
 FILE_WRITING_TOOLS = frozenset({"draft_file", "convert_file"})
 
@@ -601,6 +617,62 @@ def _calls_by_id(messages: list[Msg]) -> dict[str, tuple[str, dict]]:
         for call in msg.tool_calls:
             out[call.id] = (call.name, call.arguments if isinstance(call.arguments, dict) else {})
     return out
+
+
+def _without_measured_lines(text: str) -> str:
+    """`text` minus its `Tret measured:` lines: the engine's own count of a page
+    is a measurement (`EvidenceSet.measured`), and must not also sit in the plain
+    pool, where "14,200 tonnes" would clear against a page of 14,200 characters."""
+    return "\n".join(line for line in text.split("\n") if not line.startswith(MEASURED_LINE_PREFIX))
+
+
+def _calculated_result(payload: object, evidence: set[str]) -> str | None:
+    """The normalized result of a `calculate` call, when it may join the evidence.
+
+    `payload` is the structured `{"operands": [...], "result": "..."}` the tool
+    handed the harness. Every operand (a literal as the model wrote it, `%` kept,
+    thousands commas dropped) must be a neutral constant (`calculator.NEUTRAL_CONSTANTS`) or
+    be supported by `evidence` (what the run gathered BEFORE this call, earlier
+    accepted results included) under the same rules a reply figure is held to:
+    exact, rounded, percent/fraction (`_supported_by_evidence`). At least one
+    operand must be a non-neutral supported figure: otherwise a model could build
+    any number out of 12 * 100 + ... and have it accepted. The payload also carries
+    the normalised `expression`; it is parsed again (`result_depends_on_operands`)
+    and refused unless it gives the same operands and result, neutral constants
+    only scale, and the result moves when each non-neutral operand does. Anything
+    else returns None and the result stays unsupported.
+
+    The result then enters the pool as a plain number, so a reply claim matches it
+    exactly as it would any other evidence: equal, rounded to the claim's own
+    decimals (half up), or percent/fraction. The tool rounds its own result to at
+    most six decimals; no further looseness is added here."""
+    if not isinstance(payload, dict):
+        return None
+    operands, result, expression = payload.get("operands"), payload.get("result"), payload.get("expression")
+    if not isinstance(operands, list) or not operands or not isinstance(result, str) or not isinstance(expression, str):
+        return None
+    decimals = [d for d in (_as_decimal(v) for v in evidence) if d is not None]
+    anchored = False
+    for raw in operands:
+        if not isinstance(raw, str):
+            return None
+        try:
+            norm = _normalize(raw)
+            Decimal(norm)  # must parse
+        except (InvalidOperation, ValueError):
+            return None
+        if is_neutral_operand(raw):
+            continue
+        if not _supported_by_evidence(raw, norm, evidence, decimals):
+            return None
+        anchored = True
+    if not anchored or not result_depends_on_operands(expression, operands, result):
+        return None
+    try:
+        out = abs(Decimal(result))
+        return _normalize(str(out)) if out.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
 
 
 def evidence_numbers(
@@ -682,27 +754,47 @@ def evidence_numbers(
         numbers.update(extract_numbers(text or "", lenient=True))
         dates.update(extract_dates(text or ""))
 
+    # What the user and the registry hold counts from the start, so a `calculate`
+    # call is checked against it however early in the run it came.
+    add(task_input.get("message") or "")
+    for entry in task_input.get("_history") or []:
+        if isinstance(entry, dict) and entry.get("role") == "user":
+            add(entry.get("content") or "")
+    for entry in retrieved or []:
+        add(str(entry.get("value", "")))
+
     for msg in messages:
         meta = msg.meta or {}
         if msg.role == "tool":
             name, args = calls.get(msg.tool_call_id, ("", {}))
             if name in MEASURING_TOOLS:
                 # The engine's own measurement of a file (bytes, characters,
-                # words, rows), read from structured meta on a SUCCESS result
-                # only; never the result text, the file's content or the
-                # model's arguments. Deliberately NOT reduced by the call's
-                # argument numbers: a measured 4,120 that also happens to appear
-                # inside the drafted text is still a true measurement.
+                # words, rows) or of a fetched page's text, read from structured
+                # meta on a SUCCESS result only; never the result text, the
+                # file's content or the model's arguments. Deliberately NOT
+                # reduced by the call's argument numbers: a measured 4,120 that
+                # also happens to appear inside the drafted text is still a true
+                # measurement.
                 if not meta.get("error"):
                     for value in meta.get(MEASURED_META_KEY) or ():
                         measured |= extract_numbers(str(value), lenient=True)
+                if name not in PAGE_READING_TOOLS:
+                    continue
+            if name == CALCULATE_TOOL:
+                # Never through its text. Its result is evidence only when the
+                # structured operands are themselves backed by what came before.
+                if not meta.get("error"):
+                    result = _calculated_result(meta.get(CALCULATED_META_KEY), numbers)
+                    if result is not None:
+                        numbers.add(result)
                 continue
             if (msg.content or "").lstrip().startswith(GENERATED_MARKER):
                 continue
             if name == "read_document" and str(args.get("document_id", "")).lower() in generated_ids:
                 continue
-            result_numbers = extract_numbers(msg.content or "", lenient=True)
-            result_dates = extract_dates(msg.content or "")
+            content = _without_measured_lines(msg.content or "") if name in PAGE_READING_TOOLS else msg.content or ""
+            result_numbers = extract_numbers(content, lenient=True)
+            result_dates = extract_dates(content)
             call_json = call_args.get(msg.tool_call_id)
             if call_json:
                 result_numbers -= extract_numbers(call_json, lenient=True)
@@ -714,13 +806,6 @@ def evidence_numbers(
                 continue
             add(msg.content or "")
         # assistant-role messages are never evidence — see docstring.
-
-    add(task_input.get("message") or "")
-    for entry in task_input.get("_history") or []:
-        if isinstance(entry, dict) and entry.get("role") == "user":
-            add(entry.get("content") or "")
-    for entry in retrieved or []:
-        add(str(entry.get("value", "")))
 
     return EvidenceSet(numbers, measured=measured, dates=dates)
 
@@ -947,29 +1032,52 @@ def unsupported_numbers(reply: str, evidence: set[str], *, drafted_file: bool = 
     return [d["value"] for d in unsupported_details(reply, evidence, drafted_file=drafted_file)]
 
 
-def grounding_nudge_message(unsupported: list[str], *, can_measure_file: bool = False) -> str:
+def grounding_nudge_message(
+    unsupported: list[str], *, can_measure_file: bool = False, can_calculate: bool = False
+) -> str:
     """The message appended to the conversation when a reply cites numbers
     nothing in the run backs up — same shape as the other structural nudges
     in `engine/harness.py` (`NUDGE_EMPTY_REPLY`, `NUDGE_TERMINAL`): plain
     instruction text, with the evidence for *why* carried on `meta` instead
     of parsed back out of the wording (see `services/transcript.py`'s own
-    note on textual vs. structural markers). `can_measure_file` adds the one
-    case where calling a tool again IS the right answer: a figure about a file
-    the model wrote, which `measure_file` can report exactly.
+    note on textual vs. structural markers).
+
+    Two cases are the right moment to use a tool, and come FIRST so the text
+    never reads as "do not call a tool" and "call a tool" at once: a figure about
+    the length, size or count of a file written in this conversation or of a page
+    fetched in this run (`can_measure_file`: `measure_file` reports it exactly; a
+    fetched page's length is already in the `fetch_url` result), and a total or
+    other figure worked out from retrieved ones (`can_calculate`: `calculate`).
+    Everything else keeps the original rule.
     """
-    measure = (
-        " The one exception: if a flagged figure describes a file you wrote in this "
-        "conversation (its length, size or row count), call `measure_file` and report the "
-        "measured value instead of saying it is not available."
-        if can_measure_file
-        else ""
-    )
+    first = []
+    if can_measure_file:
+        first.append(
+            "First: if a flagged figure is the length, size or count of a file you wrote in this "
+            "conversation, call `measure_file` now with the `document_id` that `draft_file` or "
+            "`convert_file` returned; if it is the length of a page fetched in this run, use the "
+            "figure the `fetch_url` result reports. State the measured value. Do not offer to "
+            "measure it and do not ask the user to count. (If you wrote no file and fetched no "
+            "page, this does not apply.)"
+        )
+    else:
+        first.append(
+            "First: if a flagged figure is the length of a page fetched in this run, state the "
+            "figure the `fetch_url` result reports; do not ask the user to count."
+        )
+    if can_calculate:
+        first.append(
+            "If a flagged figure is a total or other calculation from retrieved figures, compute "
+            "it with `calculate` and show the working in your reply; do not withdraw it."
+        )
     return (
         "Grounding check: these figures appear in none of the data retrieved in this run "
-        f"and nowhere in the conversation: {', '.join(unsupported)}. The data already "
-        "retrieved for this turn is already in the conversation above — do not call a tool "
-        "again to look for it." + measure + " Rewrite your reply using only values already retrieved or "
-        "given by the user. For any value that was not retrieved, say plainly that it is "
-        "not available, and file a data request if the task needs it. The rewrite must "
-        "still answer the user's question in full, not just drop the unsupported figures."
+        f"and nowhere in the conversation: {', '.join(unsupported)}. "
+        + " ".join(first)
+        + " For every other figure, the data already retrieved for this turn is in the "
+        "conversation above — do not call a tool again to look for it. Rewrite your reply using "
+        "only values already retrieved or given by the user. For any value that was not "
+        "retrieved, say plainly that it is not available, and file a data request if the task "
+        "needs it. The rewrite must still answer the user's question in full, not just drop the "
+        "unsupported figures."
     )

@@ -1724,6 +1724,8 @@ export interface ChatMessage {
     attempts: number
     unsupported: string[]
     first_unsupported?: string[]
+    /** Every figure flagged in any attempt, de-duplicated (newer runs only). */
+    flagged?: string[]
     /** Learning round (R11/R26): where each unsupported figure sits. */
     unsupported_detail?: GroundingDetail[]
     /** Learning round (R08/R26): figures supported only by unvetted analysis. */
@@ -6258,7 +6260,11 @@ export interface ChatWriteTargets {
 
 export interface SaveFileResult {
   finding_id: string
-  status: 'uploaded' | 'failed'
+  /** `pending` only with `unchanged`: the identical earlier save is still uploading. */
+  status: 'uploaded' | 'failed' | 'pending'
+  /** True when the content is byte-for-byte the latest save of this file: nothing was written and
+   *  `filename` / `path` name the existing save. */
+  unchanged?: boolean
   /** The name actually written: a rename (the name was taken) can differ from the one asked for. */
   filename: string
   requested_filename?: string

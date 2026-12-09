@@ -6,7 +6,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 
 import { chatFilesApi, refusalMessage, type SaveFileResult } from '../../api/client'
-import { FolderSelect, NoTargetButton, useMountedLock, useSaveTargets } from './SaveToFolder'
+import { FolderSelect, NoTargetButton, unchangedText, useMountedLock, useSaveTargets } from './SaveToFolder'
 import './chat-thread.css'
 
 /** What a host (block toolbar or draft card) needs to run the editor. */
@@ -80,6 +80,7 @@ export function FileEditor({
   const [text, setText] = useState(initialText)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const { lock, mounted } = useMountedLock()
   const unchanged = text === initialText || text.trim() === ''
 
@@ -88,6 +89,7 @@ export function FileEditor({
     lock.current = true
     setSaving(true)
     setError(null)
+    setNotice(null)
     try {
       const result = await chatFilesApi.saveFile(conversationId, {
         filename,
@@ -96,7 +98,11 @@ export function FileEditor({
         content: text,
         target_slug: s.slug || undefined,
       })
-      if (result.status === 'uploaded') {
+      if (result.unchanged || result.status === 'pending') {
+        // The same bytes are already saved (or still uploading): not a failure, and no new version.
+        void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
+        if (mounted.current) setNotice(unchangedText(result))
+      } else if (result.status === 'uploaded') {
         void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
         if (mounted.current) onSaved(result)
       } else if (mounted.current) {
@@ -133,6 +139,7 @@ export function FileEditor({
           Cancel
         </button>
         {s.noTarget && !s.chooseFolder && <span className="html-preview-status">{s.reason}</span>}
+        {notice && <span className="html-preview-status ok">{notice}</span>}
         {error && <span className="html-preview-status err">{error}</span>}
       </div>
     </div>

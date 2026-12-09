@@ -5,6 +5,8 @@ import {
   CHECK_WORDS,
   RUN_WORDS,
   calculationsDetail,
+  figuresNotIn,
+  namedFigures,
   numbersNeedSource,
   numbersNeedSourceDetail,
   pageProblems,
@@ -12,6 +14,7 @@ import {
   plainTerms,
   showNumbers,
   stopReasonPlain,
+  withFigures,
 } from '../src/components/shared/plainWords.ts'
 
 test('pick keeps the standard text unless the edition is cohort', () => {
@@ -56,4 +59,32 @@ test('plainTerms swaps jargon in cohort only', () => {
     plainTerms('cohort', text),
     'The your own method and a approved method; source check by the assistant: not enough data',
   )
+})
+
+test('badges name the figures: five at most, then "and N more"', () => {
+  assert.equal(namedFigures(['4,200', '12%']), '4,200, 12%')
+  assert.equal(namedFigures(['1', '2', '3', '4', '5', '6', '7']), '1, 2, 3, 4, 5 and 2 more')
+  assert.equal(namedFigures(['4,200', '4,200', '12%']), '4,200, 12%')
+  assert.equal(namedFigures(undefined), '')
+  assert.equal(
+    withFigures(CHECK_WORDS.numbersFixed.label, ['4,200', '12%']),
+    'Tret fixed some numbers it could not source: 4,200, 12%',
+  )
+  // An old message with nothing recorded keeps the bare label.
+  assert.equal(withFigures(CHECK_WORDS.numbersFixed.label, []), CHECK_WORDS.numbersFixed.label)
+  assert.equal(withFigures(numbersNeedSource(2), ['58', '2021']), 'Numbers: 2 need a source: 58, 2021')
+})
+
+test('figuresNotIn keeps only the flagged figures that are gone from the reply', () => {
+  const text = 'Total revenue was 2,360 and the share 12%.'
+  assert.deepEqual(figuresNotIn(['2,360', '4,200', '12%'], text), ['4,200'])
+  // a figure inside a longer one is not the same figure
+  assert.deepEqual(figuresNotIn(['4,200'], 'It was 14,200 and 4,200.5'), ['4,200'])
+  assert.deepEqual(figuresNotIn(['12%'], 'about 112% or 0.12%'), ['12%'])
+  // every flagged figure still present: nothing is listed
+  assert.deepEqual(figuresNotIn(['2,360'], text), [])
+  assert.equal(withFigures(CHECK_WORDS.numbersFixed.label, figuresNotIn(['2,360'], text)), CHECK_WORDS.numbersFixed.label)
+  // no reply text to look in: keep the whole list
+  assert.deepEqual(figuresNotIn(['2,360'], ''), ['2,360'])
+  assert.deepEqual(figuresNotIn(['2,360'], undefined), ['2,360'])
 })

@@ -248,6 +248,94 @@ async def test_delegate_parallel_lifetime_cap_refuses_the_whole_batch(
     assert ctx.children_started == 0
 
 
+async def test_delegate_parallel_width_refusal_names_the_runs_remaining(
+    db, _settings_override  # noqa: F811
+):
+    _settings_override(max_fanout=3, max_children_per_run=6)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    ctx.children_started = 4  # 2 delegated runs remain
+
+    with pytest.raises(ToolError) as excinfo:
+        await delegate_parallel(ctx, _tasks(5))
+    message = str(excinfo.value)
+    assert "at most 3 tasks at a time" in message
+    assert "Call again with at most 2 tasks" in message  # min(width, remaining)
+    assert "2 delegated runs remain in this run" in message
+    assert "group them" in message
+
+
+async def test_delegate_parallel_batch_larger_than_remaining_names_the_count_and_starts_nothing(
+    db, _settings_override  # noqa: F811
+):
+    _settings_override(max_fanout=4, max_children_per_run=6)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    ctx.children_started = 4  # 2 remain, batch of 3 fits the width but not the lifetime
+
+    before = (await db.execute(select(func.count()).select_from(Run))).scalar()
+    with pytest.raises(ToolError) as excinfo:
+        await delegate_parallel(ctx, _tasks(3))
+    message = str(excinfo.value)
+    assert "this batch has 3 tasks but only 2" in message
+    assert "call again with at most 2 tasks" in message
+    assert "grouping parts" in message
+    assert ctx.children_started == 4
+    assert (await db.execute(select(func.count()).select_from(Run))).scalar() == before
+
+
+async def test_delegate_parallel_reports_delegated_runs_left_after_success(
+    db, monkeypatch, _settings_override  # noqa: F811
+):
+    import tret.engine.harness as harness_module
+
+    _settings_override(max_fanout=4, max_children_per_run=6)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    monkeypatch.setattr(harness_module, "get_harness_engine", lambda: _BatchEngine())
+
+    result = json.loads(await delegate_parallel(ctx, _tasks(2)))
+    assert result["limits"] == "Delegated runs left in this run: 4."
+    assert "limits" not in result["results"][0]  # never inside a child's own result
+
+
+def test_tool_specs_carry_the_effective_delegation_numbers(_settings_override):
+    from tret.engine.tools import get_builtin_tools, with_delegation_limits
+
+    _settings_override(max_fanout=4, max_children_per_run=8)
+    builtins = get_builtin_tools()
+    specs = [builtins["delegate_parallel"], builtins["spawn_subagent"]]
+    base = {s.name: s.description for s in specs}
+
+    out = {s.name: s for s in with_delegation_limits(specs, objective="balanced", member_cap=3)}
+    dp = out["delegate_parallel"].description
+    assert "at most 3 tasks per call" in dp  # workspace guardrail narrows 4 -> 3
+    assert "8 delegated runs in total" in dp
+    assert "group them" in dp
+    sa = out["spawn_subagent"].description
+    assert "8 delegated runs in total" in sa
+    assert "do not start helpers for only some parts" in sa
+
+    thrift = {
+        s.name: s
+        for s in with_delegation_limits(specs, objective="eco", member_cap=None)
+    }
+    assert "at most 2 tasks per call" in thrift["delegate_parallel"].description
+
+    # The shared builtin specs are never mutated.
+    assert {s.name: s.description for s in specs} == base
+
+
+def test_tool_specs_are_left_alone_when_delegation_is_unlimited(_settings_override):
+    from tret.engine.tools import get_builtin_tools, with_delegation_limits
+
+    _settings_override(max_fanout=0, max_children_per_run=0)
+    builtins = get_builtin_tools()
+    specs = [builtins["delegate_parallel"], builtins["spawn_subagent"]]
+    out = with_delegation_limits(specs, objective="balanced", member_cap=None)
+    assert [s.description for s in out] == [s.description for s in specs]
+
+
 # ── per-child execution outcomes are independent ─────────────────────────────
 
 
@@ -521,3 +609,59 @@ async def test_seed_chat_harness_leaves_delegate_parallel_out_without_run_harnes
     await seed_chat_harness(db, workspace.id)
 
     assert "delegate_parallel" not in chat_harness.tool_names
+
+
+async def test_width_refusal_with_no_runs_left_says_none_remain(db, _settings_override):  # noqa: F811
+    _settings_override(max_fanout=3, max_children_per_run=4)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    ctx.children_started = 4
+
+    with pytest.raises(ToolError) as excinfo:
+        await delegate_parallel(ctx, _tasks(5))
+    message = str(excinfo.value)
+    assert "No delegated runs remain" in message and "finish the work here" in message
+    assert "at most 0 tasks" not in message and "at most 1 tasks" not in message
+
+
+async def test_width_refusal_with_one_run_left_points_to_a_single_call(db, _settings_override):  # noqa: F811
+    _settings_override(max_fanout=3, max_children_per_run=4)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    ctx.children_started = 3
+
+    with pytest.raises(ToolError) as excinfo:
+        await delegate_parallel(ctx, _tasks(5))
+    message = str(excinfo.value)
+    assert "spawn_subagent or run_harness_task" in message
+    assert "at most 1 tasks" not in message
+
+
+async def test_width_one_refusal_and_spec_say_to_use_spawn_subagent(db, _settings_override):  # noqa: F811
+    from tret.engine.tools import get_builtin_tools, with_delegation_limits
+
+    _settings_override(max_fanout=1, max_children_per_run=0)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    with pytest.raises(ToolError) as excinfo:
+        await delegate_parallel(ctx, _tasks(2))
+    message = str(excinfo.value)
+    assert "spawn_subagent or run_harness_task" in message and "at most 1 tasks" not in message
+
+    specs = [get_builtin_tools()["delegate_parallel"]]
+    (spec,) = with_delegation_limits(specs, objective="balanced", member_cap=None)
+    assert "at most 1 tasks per call" not in spec.description
+    assert "not usable in this run" in spec.description and "spawn_subagent one at a time" in spec.description
+
+
+async def test_a_batch_refused_for_width_says_nothing_was_started_once(db, _settings_override):  # noqa: F811
+    _settings_override(max_fanout=4, max_children_per_run=6)
+    workspace_id, project_id, parent_id, _specialist_id = await _setup(db)
+    ctx = _ctx(db, workspace_id=workspace_id, project_id=project_id, run_id=parent_id)
+    ctx.children_started = 4  # 2 remain: the batch of 3 does not fit
+
+    with pytest.raises(ToolError) as excinfo:
+        await delegate_parallel(ctx, _tasks(3))
+    message = str(excinfo.value)
+    assert message.count("Nothing was started") == 1 and message.endswith("Nothing was started.")
+    assert "no task in this batch was started" not in message

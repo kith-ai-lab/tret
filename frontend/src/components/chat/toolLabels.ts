@@ -34,6 +34,7 @@ const LABELS: Record<string, ToolLabel> = {
     many: (n) => `Wrote ${n} drafts`,
     doing: 'Writing a draft',
   },
+  calculate: { one: 'Calculated', doing: 'Calculating' },
   measure_file: {
     one: 'Measured a file',
     many: (n) => `Measured ${n} files`,

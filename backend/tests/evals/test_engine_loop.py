@@ -44,7 +44,7 @@ from tret.router_llm.router import RoutingDecision
 def _legacy_grounding(grounding: dict) -> dict:
     """ without the Learning-round additions (,
     ), which test_learning_run_loop.py covers."""
-    return {k: v for k, v in grounding.items() if k not in ("unsupported_detail", "unvetted", "skipped_code_blocks")}
+    return {k: v for k, v in grounding.items() if k not in ("unsupported_detail", "unvetted", "skipped_code_blocks", "flagged")}
 
 
 def _lookup(dataset: str, **filters) -> ScriptedCall:

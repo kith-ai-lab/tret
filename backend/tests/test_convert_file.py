@@ -1,5 +1,5 @@
 """`convert_file`: a drafted Markdown or CSV file becomes a Word, PowerPoint or Excel
-file, is saved as its own bytes, and never carries a formula. Reuses the disposable
+file, is saved as its own bytes, and carries a formula only from the strict allowlist. Reuses the disposable
 sqlite/Graph fakes of test_learning_files and the draft helpers of
 test_chat_drafts_and_edits."""
 from __future__ import annotations
@@ -75,18 +75,67 @@ async def test_markdown_becomes_a_word_file_with_its_heading_and_paragraph(env):
     assert str(len(data)) in line
 
 
-async def test_markdown_becomes_a_powerpoint_with_a_slide_per_heading(env):
+DECK = "# Quarterly Plan\n\n## Risks\n\n- supply\n- demand\n\n## Next steps\n\nShip it.\n"
+
+
+def _slide_texts(data: bytes) -> list[str]:
     from pptx import Presentation
 
-    await _convert(env, "plan.md", MD, "pptx")
-    data = await _read(await _converted(env, "plan.pptx"))
-    slides = Presentation(io.BytesIO(data)).slides
-    # the title slide, then one slide for each level 1/2 heading section (no provenance slides)
-    texts = [" ".join(sh.text_frame.text for sh in s.shapes if sh.has_text_frame) for s in slides]
-    assert len(slides) >= 3 and any("Risks" in t for t in texts) and not any("Provenance" in t for t in texts)
+    return [
+        " ".join(sh.text_frame.text for sh in s.shapes if sh.has_text_frame)
+        for s in Presentation(io.BytesIO(data)).slides
+    ]
 
 
-async def test_csv_becomes_a_sheet_with_typed_numbers_and_no_formulas(env):
+async def test_markdown_becomes_a_powerpoint_with_a_slide_per_heading(env):
+    await _convert(env, "deck.md", DECK, "pptx")
+    texts = _slide_texts(await _read(await _converted(env, "deck.pptx")))
+    # the title slide, then exactly one slide for each level 2 heading (no provenance slides)
+    assert len(texts) == 3
+    assert "Quarterly Plan" in texts[0] and "Risks" in texts[1] and "Next steps" in texts[2]
+    assert not any("Provenance" in t for t in texts)
+
+
+async def test_text_before_the_first_heading_is_an_overview_slide(env):
+    _, out = await _convert(env, "plan.md", MD, "pptx")
+    texts = _slide_texts(await _read(await _converted(env, "plan.pptx")))
+    assert len(texts) == 4 and "Overview" in texts[1]  # title + Overview + Risks + Next steps
+    assert "4 slides in total, including the title slide" in out and "an Overview slide" in out
+
+
+async def test_the_reported_slide_count_is_the_real_count_with_an_overflow_section(env):
+    bullets = "\n".join(f"- point number {i}" for i in range(20))
+    md = f"# Big Deck\n\n## Only section\n\n{bullets}\n\n## Last\n\nDone.\n"
+    ctx = _ctx(env)
+    await _draft(env, "big.md", md)
+    (src,) = await _docs(env, "big.md")
+    out = await tools_module.convert_file(ctx, str(src.id), "pptx")
+    texts = _slide_texts(await _read(await _converted(env, "big.pptx")))
+    assert len(texts) > 3 and any("(cont.)" in t for t in texts)  # the long section ran over
+    n = len(texts)
+    assert f"The deck has {n} slides in total, including the title slide" in out
+    assert "continuation slide(s) for long sections" in out
+    # the same figure goes to the number check as structured meta, never parsed from text
+    assert str(n) in ctx.tool_meta["measured"]
+    assert working_files.pptx_structure(await _read(await _converted(env, "big.pptx")), md).slides == n
+
+
+async def test_a_plain_deck_report_has_no_explanation_of_extra_slides(env):
+    _, out = await _convert(env, "deck.md", DECK, "pptx")
+    assert "3 slides in total, including the title slide." in out and "(of which" not in out
+
+
+async def test_xlsx_result_reports_rows_columns_and_formulas(env):
+    ctx = _ctx(env)
+    await _draft(env, "totals.csv", "item,qty\nA,2\nB,3\nTotal,=SUM(B2:B3)\nBad,=HYPERLINK(\"http://x\")\n")
+    (src,) = await _docs(env, "totals.csv")
+    out = await tools_module.convert_file(ctx, str(src.id), "xlsx")
+    assert "5 rows (including the header row) and 2 columns" in out
+    assert "1 cells were written as live formulas and 1 cells starting with = were kept as text" in out
+    assert {"5", "2", "1"} <= set(ctx.tool_meta["measured"])
+
+
+async def test_csv_becomes_a_sheet_with_typed_numbers_and_only_allowed_formulas(env):
     from openpyxl import load_workbook
 
     await _convert(env, "data.csv", CSV, "xlsx")
@@ -98,8 +147,9 @@ async def test_csv_becomes_a_sheet_with_typed_numbers_and_no_formulas(env):
     assert ws["C2"].value == 12.5 and ws["C3"].value == -3 and ws["C4"].value == 0  # typed numbers
     assert ws["B2"].value == "01234" and ws["B2"].data_type == "s"  # leading zero kept
     assert ws["D2"].value == "12345678901234567890"  # more than 15 digits stays text
-    assert ws["E2"].value.startswith("=HYPERLINK(") and ws["E3"].value == "=1+1" and ws["E4"].value == "@cmd"
-    assert not [c for row in ws.iter_rows() for c in row if c.data_type == "f"]
+    assert ws["E2"].value.startswith("=HYPERLINK(") and ws["E2"].data_type == "s" and ws["E4"].value == "@cmd"
+    assert ws["E3"].value == "=1+1" and ws["E3"].data_type == "f"  # plain arithmetic is allowed
+    assert [c.coordinate for row in ws.iter_rows() for c in row if c.data_type == "f"] == ["E3"]
 
 
 async def test_unsupported_sources_and_formats_are_refused(env):
@@ -203,7 +253,7 @@ async def test_autosave_saves_an_office_file_as_its_own_bytes(env, conn, graph):
     conv_id = env.conv.id
     await chat_files.autosave_reply(conv_id, 0)
     uploads = {c["filename"]: c["data"] for c in graph if not c["filename"].endswith(".audit.json")}
-    assert sorted(uploads) == ["data-v1.csv", "data-v1.xlsx"] or "data-v1.xlsx" in uploads
+    assert sorted(uploads) == ["data-v1.csv", "data-v1.xlsx"]
     xlsx = await _converted(env, "data.xlsx")
     assert uploads["data-v1.xlsx"] == await _read(xlsx)
 
@@ -261,9 +311,9 @@ def test_a_csv_over_the_cell_cap_is_refused_without_reading_the_rest(monkeypatch
 def test_a_csv_with_xml_illegal_characters_converts_cleanly():
     from openpyxl import load_workbook
 
-    text = "name,note\nAcme,bad\ufffe\x01\x0bchars\n\x00=1+1,\ud800x\n"
+    text = "name,note\nAcme,bad\ufffe\x01\x0bchars\n\x00=HYPERLINK(1),\ud800x\n"
     ws = load_workbook(io.BytesIO(working_files.csv_to_xlsx(text))).active
-    assert ws["B2"].value == "badchars" and ws["A3"].value == "=1+1" and ws["B3"].value == "x"
+    assert ws["B2"].value == "badchars" and ws["A3"].value == "=HYPERLINK(1)" and ws["B3"].value == "x"
     assert not [c for row in ws.iter_rows() for c in row if c.data_type == "f"]
 
 
@@ -304,3 +354,248 @@ async def test_convert_file_hands_its_measured_size_to_the_harness_as_meta(env):
     await tools_module.convert_file(ctx, str(src.id), "docx")
     doc = await _converted(env, "plan.docx")
     assert str(doc.byte_size) in ctx.tool_meta["measured"]
+
+
+async def _turn_with_converts(env, reply, drafts, converts):
+    """One chat turn whose run drafts files and converts them BEFORE the turn is
+    recorded (and autosaved), as the real agent does. `converts` is `[(source name, format)]`."""
+    import uuid
+
+    from tret.api import chat
+    from tret.db.models import Run
+
+    run = Run(
+        project_id=env.project.id, harness_id=uuid.uuid4(), task_type="chat",
+        conversation_id=env.conv.id, created_by=env.user.id, model_used="m-1",
+        status="completed", task_input={}, messages=[{"role": "assistant", "content": reply}],
+    )
+    env.db.add(run)
+    await env.db.commit()
+    for name, text in drafts:
+        await _draft(env, name, text, "create", run_id=run.id)
+    await env.db.commit()
+    for name, fmt in converts:
+        src = next(d for d in await _docs(env, name) if not d.meta.get("superseded_by"))
+        await tools_module.convert_file(_ctx(env, run.id), str(src.id), fmt)
+    await env.db.commit()
+    await chat._execute_and_record(run.id, env.conv.id)
+    import asyncio
+
+    while chat._background_tasks:
+        await asyncio.gather(*list(chat._background_tasks))
+    await env.db.refresh(env.conv)
+    return run
+
+
+@pytest.mark.parametrize(
+    "source, text, fmt",
+    [("data.csv", CSV, "xlsx"), ("plan.md", MD, "docx"), ("plan.md", MD, "pptx")],
+)
+async def test_autosave_uploads_the_converted_office_file_in_the_same_turn(env, conn, graph, source, text, fmt):
+    await _turn_with_converts(env, "Done, see the files.", [(source, text)], [(source, fmt)])
+    uploads = {c["filename"]: c["data"] for c in graph if not c["filename"].endswith(".audit.json")}
+    stem = source.rsplit(".", 1)[0]
+    assert sorted(uploads) == sorted([f"{stem}-v1.{source.rsplit('.', 1)[1]}", f"{stem}-v1.{fmt}"])
+    converted = await _converted(env, f"{stem}.{fmt}")
+    assert uploads[f"{stem}-v1.{fmt}"] == await _read(converted)
+
+
+# ── live formulas: a strict allowlist, everything else stays text ─────────────
+ALLOWED_FORMULAS = [
+    ("=SUM(B2:B9)", "=SUM(B2:B9)"),
+    ("=sum(b2:b9)", "=SUM(B2:B9)"),
+    ("=1+1", "=1+1"),
+    ("=A1+B1*2", "=A1+B1*2"),
+    ("=$B$2/$B$3", "=$B$2/$B$3"),
+    ("=AVERAGE(A2:A10)", "=AVERAGE(A2:A10)"),
+    ("=MIN(A1,B1,C1)", "=MIN(A1,B1,C1)"),
+    ("=MAX(A2:A5, 10)", "=MAX(A2:A5,10)"),
+    ("=COUNT(A:A)".replace("A:A", "A1:A9"), "=COUNT(A1:A9)"),
+    ("=COUNTA(A1:A3)", "=COUNTA(A1:A3)"),
+    ("=ROUND(A1/3,2)", "=ROUND(A1/3,2)"),
+    ("=ROUNDUP(A1,0)", "=ROUNDUP(A1,0)"),
+    ("=ROUNDDOWN(A1,1)", "=ROUNDDOWN(A1,1)"),
+    ("=ABS(A1-B1)", "=ABS(A1-B1)"),
+    ("=IF(A1>=B1,A1,B1)", "=IF(A1>=B1,A1,B1)"),
+    ("=IF(A1<>0,1,0)", "=IF(A1<>0,1,0)"),
+    ("=SUMPRODUCT(A1:A3,B1:B3)", "=SUMPRODUCT(A1:A3,B1:B3)"),
+    ("=MEDIAN(A1:A9)", "=MEDIAN(A1:A9)"),
+    ("=(A1+B1)^2", "=(A1+B1)^2"),
+    ("=SUM(A1:A3)/COUNT(A1:A3)", "=SUM(A1:A3)/COUNT(A1:A3)"),
+    ("=-A1+2", "=-A1+2"),
+    ("=1.5*2", "=1.5*2"),
+]
+
+
+@pytest.mark.parametrize("text, expected", ALLOWED_FORMULAS)
+def test_allowed_formulas_validate_and_are_rebuilt_uppercase(text, expected):
+    assert working_files.validate_formula(text) == expected
+
+
+HOSTILE = [
+    '=HYPERLINK("http://x","hi")',
+    "=HYPERLINK(A1)",
+    "@cmd",
+    "=cmd|' /C calc'!A0",
+    '=WEBSERVICE("http://x")',
+    "=Sheet2!A1",
+    "='Sheet 2'!A1",
+    "=[1]Sheet1!A1",
+    '=SUM(A1:A2)&"x"',
+    "=SUM(A1:A2)&A3",
+    '=INDIRECT("A1")',
+    "=INDIRECT(A1)",
+    "+1+1",
+    "-2+3",
+    "=DDE(\"cmd\",\"x\",\"y\")",
+    "=CALL(\"kernel32\",\"WinExec\")",
+    "=EXEC(A1)",
+    '=IMPORTXML("http://x","//a")',
+    "=IMPORTDATA(A1)",
+    "=SUM(A1:A2",
+    "=SUM(A1:A2))",
+    "=(A1",
+    "=SUM()",
+    "=SUM(,A1)",
+    "=ROUND(A1)",
+    "=ABS(A1,B1)",
+    "=IF(A1)",
+    "=A1:",
+    "=:A1",
+    "=A1:B2:C3",
+    "=A1:5",
+    "=SUM(A:A)",
+    "=SUM(1:3)",
+    "=myname+1",
+    "=NAME",
+    "=A1;B1",
+    "=A1|B1",
+    "=A1%",
+    "=A1#",
+    "=@A1",
+    "=A1 \t+ B1",
+    "=A1\r+B1",
+    "=A1\n+B1",
+    "=A1\u00a0+B1",
+    "=\uff21\uff11+1",
+    "=XFDD1+1",
+    "=A12345678+1",
+    "=A0+1",
+    "=\"text\"",
+    "='x'",
+    "=SUM(A1:A2)'",
+    "={1,2}",
+    "=A1<>",
+    "==A1",
+    "=1+",
+    "=*2",
+    "=1 2",
+    "=2A",
+    "=1e5",
+    "=SUM (A1:A2) x",
+    "=LOG10(A1)",
+    "=SUM(" * 30 + "A1" + ")" * 30,
+    "=" + "1+" * 120 + "1",
+    "=",
+    "= ",
+    "",
+    "plain",
+    " =SUM(A1)",
+]
+
+
+@pytest.mark.parametrize("text", HOSTILE)
+def test_hostile_formula_text_is_never_a_formula(text):
+    assert working_files.validate_formula(text) is None
+
+
+def test_hostile_cells_are_stored_as_text_in_the_workbook():
+    from openpyxl import load_workbook
+
+    cells = [t for t in HOSTILE if t.startswith(("=", "+", "-", "@")) and "\n" not in t and "\r" not in t]
+    assert len(cells) >= 20
+    import csv
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["h"])
+    for t in cells:
+        writer.writerow([t])
+    result = working_files.build_xlsx(buf.getvalue())
+    assert result.formulas == 0
+    ws = load_workbook(io.BytesIO(result.data)).active
+    values = [row[0].value for row in ws.iter_rows(min_row=2)]
+    assert values == [working_files._cell_text(t) for t in cells]
+    assert not [c for row in ws.iter_rows() for c in row if c.data_type == "f"]
+
+
+def test_allowed_formulas_become_formula_cells_and_round_trip():
+    from openpyxl import load_workbook
+
+    csv_text = "item,qty\nA,2\nB,3\nTotal,=SUM(B2:B3)\nMean,=average(b2:b3)\nBad,=HYPERLINK(1)\nNeg,-2+3\nPlus,+1+1\n"
+    result = working_files.build_xlsx(csv_text)
+    assert (result.rows, result.columns, result.formulas, result.kept_as_text) == (8, 2, 2, 1)
+    ws = load_workbook(io.BytesIO(result.data)).active
+    assert (ws["B4"].data_type, ws["B4"].value) == ("f", "=SUM(B2:B3)")
+    assert (ws["B5"].data_type, ws["B5"].value) == ("f", "=AVERAGE(B2:B3)")
+    assert (ws["B6"].data_type, ws["B6"].value) == ("s", "=HYPERLINK(1)")
+    assert (ws["B7"].data_type, ws["B7"].value) == ("s", "-2+3")
+    assert (ws["B8"].data_type, ws["B8"].value) == ("s", "+1+1")
+    assert ws["A4"].value == "Total"
+
+
+def test_a_header_cell_is_never_a_formula():
+    from openpyxl import load_workbook
+
+    result = working_files.build_xlsx("=SUM(A1),b\n1,2\n")
+    ws = load_workbook(io.BytesIO(result.data)).active
+    assert (ws["A1"].data_type, ws["A1"].value) == ("s", "=SUM(A1)") and result.formulas == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "=ZZZ1", "=A0", "=A1048577", "=XFE1", "=SUM(A1:XFD1048576)", "=SUMPRODUCT(A1:Z99999,A1:Z99999)",
+        "=ZZZ9999999", "=SUMPRODUCT(A1:XFD1048576)",
+        # each range is under 1,000,000 cells, but together they are over 2,000,000
+        "=SUM(A1:J99999,A1:J99999,A1:J99999)",
+    ],
+)
+def test_references_outside_the_grid_or_too_large_stay_text(text):
+    assert working_files.validate_formula(text) is None
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("=SUM(B2:B9)", "=SUM(B2:B9)"),
+        ("=XFD1048576", "=XFD1048576"),
+        ("=SUM(A1:J100000)", "=SUM(A1:J100000)"),
+        ("=SUM(J100000:A1)", "=SUM(J100000:A1)"),  # corners in either order
+        ("=SUM(A1:J99999,A1:J99999)", "=SUM(A1:J99999,A1:J99999)"),
+    ],
+)
+def test_references_inside_the_grid_are_formulas(text, expected):
+    assert working_files.validate_formula(text) == expected
+
+
+async def test_the_authors_own_overview_notes_and_cont_headings_are_not_reported_as_added(env):
+    md = "# Deck\n\n## Overview\n\nOne.\n\n## Notes\n\nTwo.\n\n## Costs (cont.)\n\nThree.\n"
+    _, out = await _convert(env, "own.md", md, "pptx")
+    texts = _slide_texts(await _read(await _converted(env, "own.pptx")))
+    assert len(texts) == 4
+    deck = working_files.pptx_structure(await _read(await _converted(env, "own.pptx")), md)
+    assert (deck.slides, deck.continuation, deck.overview, deck.notes) == (4, 0, False, False)
+    assert "4 slides in total, including the title slide." in out and "(of which" not in out
+
+
+def test_added_overview_notes_and_continuation_are_still_reported():
+    from tret.services import working_files as wf
+
+    bullets = "\n".join(f"- point number {i}" for i in range(20))
+    md = f"# Deck\n\nIntro text.\n\n## Big\n\n{bullets}\n\n---\n\nSpeaker notes.\n"
+    deck = wf.pptx_structure(wf.markdown_to_pptx(md, "Deck"), md)
+    assert deck.overview and deck.notes and deck.continuation >= 1
+    # a rule followed only by a heading adds nothing
+    md2 = "# Deck\n\n## A\n\nx\n\n---\n\n## B\n\ny\n"
+    assert wf.pptx_structure(wf.markdown_to_pptx(md2, "Deck"), md2).notes is False
