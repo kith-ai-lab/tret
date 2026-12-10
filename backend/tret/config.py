@@ -782,6 +782,10 @@ class Settings(BaseSettings):
     smtp_username: str = ""
     smtp_password: str = ""
     smtp_tls: bool = True
+    # Comma-separated operator addresses told about every new sign-up (and, on
+    # a billing extension, every payment) — tret/services/mailer.py's
+    # `notify_operators_soon`. Empty (default) means off; needs email_mode on.
+    operator_notify_to: str = ""
 
     @field_validator("email_mode", mode="before")
     @classmethod

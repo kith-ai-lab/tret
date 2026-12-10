@@ -379,6 +379,9 @@ services:
       TRET_SMTP_USERNAME: ${TRET_SMTP_USERNAME:-}
       TRET_SMTP_PASSWORD: ${TRET_SMTP_PASSWORD:-}
       TRET_SMTP_TLS: ${TRET_SMTP_TLS:-true}
+      # Operator addresses emailed about each new sign-up (comma-separated).
+      # Empty means off; needs TRET_EMAIL_MODE on as well.
+      TRET_OPERATOR_NOTIFY_TO: ${TRET_OPERATOR_NOTIFY_TO:-}
       # In-process extension modules, comma-separated dotted module names.
       # Empty (the default here) is what this image ships: the extension seam
       # in tret/engine/extensions.py is entirely inert.

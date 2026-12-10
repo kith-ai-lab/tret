@@ -14,6 +14,13 @@ import { api } from '../api/client'
  *    could do here.
  *  - `both` — the form, a divider, and the SSO button.
  *
+ *  Whenever SSO is available there is also a "Create account" button: the
+ *  same login URL with `signup=1`, which the server turns into Auth0's
+ *  `screen_hint=signup` so the hosted page opens on its sign-up tab. In the
+ *  cohort edition the two SSO buttons come first ("Log in or create an
+ *  account") and the password form hides behind a text toggle — a bootstrap
+ *  admin still uses it, so it must keep working.
+ *
  *  A failed config fetch falls back to the password form: a broken /config
  *  endpoint must never be the thing that locks every user out of signing in.
  *
@@ -25,6 +32,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showEmailForm, setShowEmailForm] = useState(false)
 
   const configQuery = useQuery({
     queryKey: ['auth-config'],
@@ -55,6 +63,30 @@ export function Login({ onLogin }: { onLogin: () => void }) {
   const showPassword = mode !== 'oidc'
   const showSso = mode !== 'password' && !!ssoUrl
   const next = `${location.pathname}${location.search}`
+  const cohort = configQuery.data?.edition === 'cohort'
+  // Cohort leads with SSO and tucks the password form behind a toggle; with no
+  // SSO there is nothing to lead with, so the form stays visible.
+  const ssoFirst = cohort && showSso
+  const formVisible = showPassword && (!ssoFirst || showEmailForm)
+  const goSso = (signup: boolean) => {
+    window.location.href = `${ssoUrl}?next=${encodeURIComponent(next)}${signup ? '&signup=1' : ''}`
+  }
+
+  const ssoButtons = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <button
+        type="button"
+        className="btn btn-primary"
+        style={{ width: '100%' }}
+        onClick={() => goSso(false)}
+      >
+        {ssoFirst ? 'Log in' : 'Continue to sign in'}
+      </button>
+      <button type="button" className="btn" style={{ width: '100%' }} onClick={() => goSso(true)}>
+        Create account
+      </button>
+    </div>
+  )
 
   return (
     <div className="login-wrap">
@@ -63,10 +95,37 @@ export function Login({ onLogin }: { onLogin: () => void }) {
           <Wordmark size={26} />
         </div>
         <div className="view-sub" style={{ marginBottom: 18 }}>
-          analyst workbench — sign in
+          {ssoFirst ? 'Log in or create an account' : 'analyst workbench — sign in'}
         </div>
 
-        {showPassword && (
+        {ssoFirst && ssoButtons}
+
+        {ssoFirst && showPassword && !showEmailForm && (
+          <div style={{ marginTop: 16, textAlign: 'center' }}>
+            <button
+              type="button"
+              className="mono-label"
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                textDecoration: 'underline',
+              }}
+              onClick={() => setShowEmailForm(true)}
+            >
+              Sign in with email and password
+            </button>
+          </div>
+        )}
+
+        {ssoFirst && formVisible && (
+          <div className="login-divider">
+            <span>or</span>
+          </div>
+        )}
+
+        {formVisible && (
           <form onSubmit={submit}>
             <div className="field">
               <label className="mono-label">Email</label>
@@ -75,7 +134,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 autoComplete="username"
-                autoFocus
+                autoFocus={!ssoFirst || showEmailForm}
                 required
               />
             </div>
@@ -105,24 +164,13 @@ export function Login({ onLogin }: { onLogin: () => void }) {
           </form>
         )}
 
-        {showPassword && showSso && (
+        {!ssoFirst && showPassword && showSso && (
           <div className="login-divider">
             <span>or</span>
           </div>
         )}
 
-        {showSso && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ width: '100%' }}
-            onClick={() => {
-              window.location.href = `${ssoUrl}?next=${encodeURIComponent(next)}`
-            }}
-          >
-            Continue to sign in
-          </button>
-        )}
+        {!ssoFirst && showSso && ssoButtons}
 
         {!showPassword && !showSso && (
           <div className="error-text">

@@ -6,6 +6,7 @@ import { Link } from 'react-router-dom'
 
 import { getAcceptedStates, setAccepted } from '../../api/acceptedFiles'
 import type { ChatMessage, ChatSavedFile, GroundingDetail } from '../../api/client'
+import { hasUnresolvedFailure } from './savedFiles'
 import { type Edition, useEdition } from '../../edition'
 import {
   CHECK_WORDS,
@@ -238,7 +239,9 @@ export function buildChecks(message: ChatMessage, edition: Edition = 'standard')
       key: 'steps',
       label: plain ? CHECK_WORDS.steps.label : 'Ran out of steps',
       tone: 'warn',
-      detail: plain ? CHECK_WORDS.steps.detail : 'The run reached its step limit. Partial results were kept.',
+      detail: plain
+        ? `${CHECK_WORDS.steps.detail} Select Continue to pick up from there.`
+        : 'The run reached its step limit. Partial results were kept; Continue picks up from there.',
     })
   }
   if (message.stop_reason === 'degenerate_output' || guard?.degenerate) {
@@ -307,7 +310,7 @@ export function buildChecks(message: ChatMessage, edition: Edition = 'standard')
   if (saved.length > 0) {
     // Only an attempted upload that failed is a problem; waiting for approval
     // or a declined save is a neutral state, not an error.
-    const anyFailed = saved.some((f) => f.status === 'failed')
+    const anyFailed = hasUnresolvedFailure(saved)
     const anyWaiting = saved.some((f) => f.status === 'pending_approval')
     const anyDeclined = saved.some((f) => f.status === 'rejected')
     badges.push({

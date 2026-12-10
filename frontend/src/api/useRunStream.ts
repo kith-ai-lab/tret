@@ -27,6 +27,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { ContextComposition, RoutingDecision } from './client'
 import { openRunEventSource } from './fetchEventSource'
+import { appendTextDelta } from './streamText'
 
 export interface ToolCallItem {
   kind: 'tool_call'
@@ -175,6 +176,8 @@ export interface RunStreamState {
   connection: StreamConnection
   /** R01: the engine cut the reply off at the output limit (`reply_truncated`). */
   truncated: boolean
+  /** A tool call/result arrived since the last text: the next text starts a new step. */
+  stepBreak: boolean
   /** `max_output_tokens` from the `reply_truncated` frame, when reported. */
   truncatedMaxOutputTokens: number | null
 }
@@ -194,6 +197,7 @@ const initialState: RunStreamState = {
   error: null,
   connection: 'connecting',
   truncated: false,
+  stepBreak: false,
   truncatedMaxOutputTokens: null,
 }
 
@@ -311,10 +315,16 @@ export function useRunStream(runId: string | null): RunStreamState {
           : s,
       ),
     )
-    on('text_delta', (d) => setState((s) => ({ ...s, text: s.text + (typeof d.text === 'string' ? d.text : '') })))
+    on('text_delta', (d) =>
+      setState((s) => {
+        const next = appendTextDelta(s.text, typeof d.text === 'string' ? d.text : '', s.stepBreak)
+        return { ...s, ...next }
+      }),
+    )
     on('tool_call', (d) =>
       setState((s) => ({
         ...s,
+        stepBreak: true,
         ...appendItem(s.items, s.truncatedItems, {
           kind: 'tool_call',
           id: String(d.id ?? ''),
@@ -326,6 +336,7 @@ export function useRunStream(runId: string | null): RunStreamState {
     on('tool_result', (d) =>
       setState((s) => ({
         ...s,
+        stepBreak: true,
         ...appendItem(s.items, s.truncatedItems, {
           kind: 'tool_result',
           id: String(d.id ?? ''),

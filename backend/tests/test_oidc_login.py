@@ -41,7 +41,7 @@ from tret.api.auth import login_limiter
 from tret.config import get_settings
 from tret.db.engine import get_db
 from tret.db.models import Invite, User, Workspace, WorkspaceMember
-from tret.services import identity
+from tret.services import identity, mailer
 
 # ── fixed test IdP ───────────────────────────────────────────────────────────
 ISSUER_HOST = "issuer.example.test"
@@ -1302,3 +1302,106 @@ def test_a_verified_oidc_account_is_never_released(client, db, monkeypatch):
         )
     assert response.status_code == 409
     assert holder.email == "ceo@victim.com"
+
+
+# ── login: signup hint ───────────────────────────────────────────────────────
+def _authorize_params(client, **params) -> dict:
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.get(f"{ISSUER_URL}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(200, json=_discovery_doc())
+        )
+        resp = client.get("/api/auth/oidc/login", params=params, follow_redirects=False)
+    assert resp.status_code in (302, 307), resp.text
+    return parse_qs(urlsplit(resp.headers["location"]).query)
+
+
+def test_login_without_signup_has_no_screen_hint(client):
+    assert "screen_hint" not in _authorize_params(client)
+    assert "screen_hint" not in _authorize_params(client, signup="0")
+
+
+def test_login_with_signup_adds_screen_hint(client):
+    assert _authorize_params(client, signup="1")["screen_hint"] == ["signup"]
+
+
+# ── operator email on new sign-up ────────────────────────────────────────────
+@pytest.fixture
+def operator_mail(client, monkeypatch):
+    """Operator notifications on, transport faked; returns (sent, drain)."""
+    sent: list[tuple[str, str, str]] = []
+
+    async def fake_send(to, subject, text):
+        sent.append((to, subject, text))
+        return mailer.SendResult(sent=True)
+
+    monkeypatch.setattr(mailer, "send_email", fake_send)
+    monkeypatch.setenv("TRET_EMAIL_MODE", "resend")
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", "ops@example.org")
+    get_settings.cache_clear()
+
+    def drain():
+        client.portal.call(mailer.drain_operator_notifications)
+
+    return sent, drain
+
+
+def test_new_jit_user_sends_exactly_one_operator_email(client, db, operator_mail):
+    sent, drain = operator_mail
+    db.add(_workspace("Default"))
+    response = _round_trip(
+        client,
+        claims={"sub": "google-oauth2|123", "email": "newbie@example.com", "name": "New Bie"},
+    )
+    assert response.status_code == 302
+    drain()
+    assert len(sent) == 1
+    to, subject, body = sent[0]
+    assert to == "ops@example.org"
+    assert subject == "[Tret] New sign-up: newbie@example.com"
+    assert "newbie@example.com" in body
+    assert "New Bie" in body
+    assert "google-oauth2" in body and "123" not in body
+    assert "Default" in body  # the workspace it landed in
+
+
+def test_sign_in_method_falls_back_to_issuer_host(client, db, operator_mail):
+    sent, drain = operator_mail
+    db.add(_workspace("Default"))
+    _round_trip(client, claims={"sub": "plain-sub", "email": "plain@example.com"})
+    drain()
+    assert len(sent) == 1
+    assert ISSUER_HOST in sent[0][2]
+
+
+def test_returning_user_sends_no_operator_email(client, db, operator_mail):
+    sent, drain = operator_mail
+    db.add(_workspace("Default"))
+    _round_trip(client, claims={"sub": "sub-ret", "email": "ret@example.com"})
+    drain()
+    assert len(sent) == 1
+    sent.clear()
+    client.cookies.clear()
+    _round_trip(client, claims={"sub": "sub-ret", "email": "ret@example.com"})
+    drain()
+    assert sent == []
+
+
+def test_linking_an_existing_password_user_sends_no_operator_email(client, db, operator_mail):
+    sent, drain = operator_mail
+    db.add(_workspace("Default"))
+    db.add(_password_user("linked@example.com", "pw-1234567890"))
+    _round_trip(
+        client, claims={"sub": "sub-link", "email": "linked@example.com", "email_verified": True}
+    )
+    drain()
+    assert sent == []
+
+
+def test_empty_operator_setting_sends_nothing(client, db, operator_mail, monkeypatch):
+    sent, drain = operator_mail
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", "")
+    get_settings.cache_clear()
+    db.add(_workspace("Default"))
+    _round_trip(client, claims={"sub": "sub-quiet", "email": "quiet@example.com"})
+    drain()
+    assert sent == []

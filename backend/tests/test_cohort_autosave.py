@@ -187,6 +187,16 @@ async def test_autosave_ignores_a_run_that_did_not_complete(env, conn, graph):
     assert graph == []
 
 
+async def test_a_run_that_ran_out_of_steps_still_autosaves_what_it_wrote(env, conn, graph):
+    await _turn(env, TWO, status="failed", stop_reason="out_of_steps")
+    assert _mains(graph) == ["site-deck-v1.html", "week-3-summary-v1.csv"]
+
+
+async def test_a_run_that_failed_for_another_reason_saves_nothing(env, conn, graph):
+    await _turn(env, TWO, status="failed", stop_reason="degenerate_output")
+    assert graph == []
+
+
 def test_names_follow_the_frontend_slug_rules():
     reply = (
         "# My Plan (v2)!\n\n```md\nno heading here\n```\n\n"

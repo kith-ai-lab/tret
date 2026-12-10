@@ -825,7 +825,8 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
 
     Cohort edition only, and only with the workspace's `autosave` guardrail on.
     A reply cut off at the output limit waits: it is saved once, joined, when
-    the continuation that finishes it completes."""
+    the continuation that finishes it completes. A reply that ran out of steps
+    is saved as it stands (its run is `failed`, but it kept its drafts)."""
     saved: list[dict] = []
     try:
         async with get_session_factory()() as db:
@@ -846,7 +847,11 @@ async def autosave_reply(conversation_id: uuid.UUID, last_message: int) -> list[
             if not 0 <= last_message < len(messages):
                 return saved
             last = messages[last_message]
-            if last.get("role") != "assistant" or last.get("status") != "completed":
+            if last.get("role") != "assistant":
+                return saved
+            # A run that stopped at its step limit is marked failed but kept its
+            # drafts and answer: those are saved. Any other failure saves nothing.
+            if last.get("status") != "completed" and last.get("stop_reason") != "out_of_steps":
                 return saved
             if last.get("truncated") or last.get("stop_reason") == "max_tokens":
                 return saved

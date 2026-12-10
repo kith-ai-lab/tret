@@ -35,6 +35,8 @@ from tret.engine.tools import _partial_results_text, _summarize_child  # noqa: E
 from tret.providers.base import Msg, ToolCall  # noqa: E402
 from tret.providers.catalog import ModelCatalog  # noqa: E402
 from tret.services.workspace import (  # noqa: E402
+    CHAT_HARNESS_LOOP_CONFIG,
+    CHAT_HARNESS_LOOP_UPGRADES,
     SUBAGENT_HARNESS_LOOP_UPGRADES,
     seed_subagent_harness,
     upgrade_seeded_loop_config,
@@ -192,6 +194,52 @@ async def test_hitting_the_step_cap_is_failed_with_out_of_steps(world):
     assert result.run.status == "failed"
     assert result.run.stop_reason == "out_of_steps"
     assert result.run.error == "Ran out of steps (2 of 2). Partial results kept."
+
+
+def _nudges(provider, marker="STEP LIMIT NEAR"):
+    """Which provider calls (0-based) carried the last-steps nudge in their wire."""
+    return [
+        i
+        for i, call in enumerate(provider.calls)
+        if any(marker in (m.content or "") for m in call.messages if isinstance(m.content, str))
+    ]
+
+
+async def _stepping(world, task_type, max_iterations):
+    provider = ReplayProvider([FABRICATED] * max_iterations)
+    harness_id = await world.create_harness(tool_names=["lookup_dataset"], max_iterations=max_iterations)
+    result = await world.run(
+        provider=provider,
+        harness_id=harness_id,
+        task_type=task_type,
+        task_input={"message": "Write the plan to the folder."},
+    )
+    return result, provider
+
+
+async def test_a_chat_run_is_told_once_when_two_steps_are_left(world):
+    result, provider = await _stepping(world, "chat", 6)
+    assert result.run.stop_reason == "out_of_steps"
+    # The note lands after step 4 of 6 (two left): the 5th and 6th calls see it, the first four do not.
+    assert _nudges(provider) == [4, 5]
+    nudged = [m for m in result.run.messages if (m.get("meta") or {}).get("engine_nudge") == "last_steps"]
+    assert len(nudged) == 1
+    assert "you have 2 steps left" in nudged[0]["content"]
+
+
+async def test_other_task_types_get_no_last_steps_note(world):
+    _, provider = await _stepping(world, "freeform", 6)
+    assert _nudges(provider) == []
+
+
+def test_chat_harness_seed_is_24_steps_and_only_an_untouched_16_is_upgraded():
+    assert CHAT_HARNESS_LOOP_CONFIG["max_iterations"] == 24
+    old = {"max_iterations": 16, "max_output_tokens": 16384, "temperature": 0.3}
+    assert upgrade_seeded_loop_config(old, CHAT_HARNESS_LOOP_UPGRADES) == {**old, "max_iterations": 24}
+    for admin_value in (12, 20, 30):
+        edited = {"max_iterations": admin_value, "max_output_tokens": 16384}
+        assert upgrade_seeded_loop_config(edited, CHAT_HARNESS_LOOP_UPGRADES) is None
+    assert upgrade_seeded_loop_config({"max_iterations": 24, "max_output_tokens": 16384}, CHAT_HARNESS_LOOP_UPGRADES) is None
 
 
 def _child(**kw):

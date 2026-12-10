@@ -346,7 +346,7 @@ async def match_or_provision(
     email: str,
     email_verified: bool,
     display_name: str,
-) -> tuple[User, uuid.UUID | None]:
+) -> tuple[User, uuid.UUID | None, bool]:
     """Resolve a verified-by-the-IdP OIDC identity to a `User`, provisioning
     one if this is its first sign-in.
 
@@ -355,6 +355,13 @@ async def match_or_provision(
     only when the user has no membership at all; otherwise it is the redeemed
     team, the fresh personal workspace, or `default_workspace_id` — the same
     default `_resolve_workspaces` reports for password login.
+
+    The third element is `created`: True only when this call JIT-provisioned a
+    brand-new `User` (never for a sub match or an email link). Every
+    provisioning path has committed the new row by the time this returns
+    (`create_workspace` / `_join_sole_workspace` commit; so does invite
+    redemption), so a caller may act on `created` — e.g. tell the operator —
+    without risking a notice for an account that was rolled back.
     """
     email = email.strip().lower()
 
@@ -365,7 +372,7 @@ async def match_or_provision(
         workspace_id = await _redeem_invites_and_resolve_workspace(
             db, existing, email, email_verified, fallback_workspace_id=None
         )
-        return existing, workspace_id
+        return existing, workspace_id, False
 
     users = (await db.execute(select(User))).scalars().all()
     by_email = next((u for u in users if u.email.strip().lower() == email), None)
@@ -399,7 +406,7 @@ async def match_or_provision(
         workspace_id = await _redeem_invites_and_resolve_workspace(
             db, by_email, email, email_verified, fallback_workspace_id=None
         )
-        return by_email, workspace_id
+        return by_email, workspace_id, False
 
     # Neither matched: JIT-provision. Auth0 is configured to allow unverified
     # login (founder decision), so with no domain allowlist this happens even
@@ -480,4 +487,4 @@ async def match_or_provision(
     workspace_id = await _redeem_invites_and_resolve_workspace(
         db, user, email, email_verified, fallback_workspace_id=home_workspace_id
     )
-    return user, workspace_id
+    return user, workspace_id, True

@@ -103,3 +103,76 @@ def test_an_agent_proposal_awaiting_approval_stays_pending_however_old():
 
 def test_the_saved_file_says_whether_it_is_a_chat_save():
     assert _saved_file(_aged_save(5))["chat_save"] is True
+
+
+def test_a_failed_save_shows_the_tret_subfolder_not_the_folder_root():
+    f = _finding("approved", {"status": "failed", "error": "boom"})
+    f.payload = {
+        **f.payload,
+        "filename": "week3/summary.html",
+        "target_path": "/Sites/Q3",
+        "relative_dir": "week3",
+    }
+    entry = _saved_file(f)
+    # What a connected write really uses: target/tret/<name>, with relative_dir counted once.
+    assert entry["path"] == "Sites/Q3/tret/week3/summary.html"
+    assert entry["status"] == "failed"
+
+
+def test_the_stored_upload_path_still_wins_over_the_fallback():
+    f = _finding("approved", {"status": "uploaded", "path": "Sites/Q3/tret/a-v1.csv"})
+    f.payload = {**f.payload, "target_path": "/Sites/Q3"}
+    assert _saved_file(f)["path"] == "Sites/Q3/tret/a-v1.csv"
+
+
+def test_steps_continuation_keeps_tools_and_differs_from_the_output_limit_one():
+    from tret.api.chat import CONTINUATION_INSTRUCTION, STEPS_CONTINUATION_INSTRUCTION, _run_task_input
+
+    steps = _run_task_input("Continue.", [], "", None, None, continue_steps=True)
+    assert steps["_continuation_steps"] is True
+    assert "_no_tools" not in steps and "_continuation" not in steps
+    assert steps["message"].endswith(STEPS_CONTINUATION_INSTRUCTION)
+    cut = _run_task_input("Continue.", [], "", None, None, continuation=True)
+    assert cut["_no_tools"] is True and cut["message"].endswith(CONTINUATION_INSTRUCTION)
+    plain = _run_task_input("Hi", [], "", None, None)
+    assert "_continuation_steps" not in plain and plain["message"] == "Hi"
+
+
+async def test_a_run_that_ran_out_of_steps_is_flagged_on_its_reply(client, session_factory):
+    from tret.api.chat import _enrich_messages
+    from tret.db.models import Run
+
+    await _setup(client, session_factory)
+    s = await _new_session(client)
+    async with session_factory() as db:
+        conv = await db.get(Conversation, uuid.UUID(s["id"]))
+        run = Run(
+            project_id=conv.project_id, harness_id=conv.harness_id, task_type="chat",
+            conversation_id=conv.id, status="failed", stop_reason="out_of_steps", task_input={},
+        )
+        db.add(run)
+        await db.flush()
+        conv.messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "partial", "run_id": str(run.id)},
+        ]
+        await db.commit()
+        out = await _enrich_messages(db, conv)
+    assert out[1]["out_of_steps"] is True and out[1]["truncated"] is False
+    assert out[1]["stop_reason"] == "out_of_steps"
+
+
+def test_save_key_matches_an_agent_proposal_with_a_later_save_of_the_same_draft():
+    # The agent's proposal keeps the drafted file in `source`; a chat save keeps it in
+    # `document_id`. Both must key as the same draft so a later save clears the failure.
+    proposal = _finding("approved", {"status": "failed", "error": "name taken"})
+    proposal.payload = {**proposal.payload, "source": {"kind": "document", "document_id": "d1"}}
+    chat_save = _finding("approved", {"status": "uploaded", "path": "Sites/Q3/tret/r-v1.md"})
+    chat_save.payload = {**chat_save.payload, "document_id": "d1"}
+    assert _saved_file(proposal)["save_key"] == _saved_file(chat_save)["save_key"] == "doc:d1"
+    block = _finding("approved", {"status": "uploaded"})
+    block.payload = {**block.payload, "message": 3, "fence": 0}
+    assert _saved_file(block)["save_key"] == "block:3:0"
+    inline = _finding("approved", {"status": "failed"})
+    inline.payload = {**inline.payload, "source": {"kind": "inline", "content": "x"}}
+    assert _saved_file(inline)["save_key"] is None
