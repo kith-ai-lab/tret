@@ -84,6 +84,7 @@ const DELEGATION_TOOLS = new Set(['run_harness_task', 'delegate_parallel', 'spaw
 
 /** R01: what the Continue button sends after a cut-off reply. */
 const CONTINUE_PROMPT = 'Continue exactly where you stopped. Do not repeat what you already wrote.'
+const CONTINUE_STEPS_PROMPT = 'Continue from where you stopped and finish the task.'
 
 const EXAMPLE_PROMPTS = [
   {
@@ -139,7 +140,9 @@ interface PendingTurn {
   runId: string
 }
 
-type SendSource = 'composer' | 'queued' | 'continue'
+type SendSource = 'composer' | 'queued' | 'continue' | 'continue_steps'
+/** A Continue button send: no attachments, and the text did not come from the composer. */
+const isContinueSource = (source?: SendSource) => source === 'continue' || source === 'continue_steps'
 
 export function Chat() {
   const queryClient = useQueryClient()
@@ -497,6 +500,8 @@ export function Chat() {
         document_ids: documentIds,
         // The Continue button: the reply is the rest of the cut-off one.
         continuation: source === 'continue',
+        // The step-limit Continue: same task, tools kept.
+        continue_steps: source === 'continue_steps',
       }),
     onSuccess: (data, { documentIds }) => {
       // Only the chips this send carried: a file attached while the landing
@@ -516,7 +521,7 @@ export function Chat() {
       // A queued message that fails goes back to the queue slot, not the composer
       // (which may hold newer typing); a failed Continue just shows the error.
       if (source === 'queued') setQueued((q) => q ?? text)
-      else if (source !== 'continue') setDraft((d) => d || text)
+      else if (!isContinueSource(source)) setDraft((d) => d || text)
       if (activeRunId) {
         setPending({ conversationId, runId: activeRunId })
         queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
@@ -583,7 +588,7 @@ export function Chat() {
     async (text: string, source: SendSource = 'composer') => {
       const trimmed = text.trim()
       // A Continue carries no attachments, so an unfinished upload does not block it.
-      if (!trimmed || (source !== 'continue' && attachmentBlockReason(attachments))) return
+      if (!trimmed || (!isContinueSource(source) && attachmentBlockReason(attachments))) return
       // R15: a second Enter while a send is still being set up (including the
       // new-session create) is ignored outright — never a second session.
       if (sendLock.held) return
@@ -599,7 +604,7 @@ export function Chat() {
         // Continue finishes the previous reply: it sends no attachments and leaves
         // the composer's chips alone for the next real message.
         const documentIds =
-          source === 'continue'
+          isContinueSource(source)
             ? []
             : attachments.flatMap((a) => (a.status === 'done' && a.docId ? [a.docId] : []))
         let conversationId = selectedId
@@ -759,7 +764,9 @@ export function Chat() {
               wording={wording}
               sessionKey={selectedId}
               conversationId={selectedId}
-              onContinue={() => void send(CONTINUE_PROMPT, 'continue')}
+              onContinue={(kind) =>
+                void (kind === 'steps' ? send(CONTINUE_STEPS_PROMPT, 'continue_steps') : send(CONTINUE_PROMPT, 'continue'))
+              }
               canContinue={!inFlight && !sendLock.held}
               onStop={pendingRunId ? () => cancelMutation.mutate(pendingRunId) : undefined}
               stopping={stopping}
@@ -960,8 +967,8 @@ function Thread({
   /** Changes when the open session changes: the view re-sticks to the bottom. */
   sessionKey: string | null
   conversationId: string | null
-  /** R01: sends the Continue prompt. */
-  onContinue: () => void
+  /** R01: sends the Continue prompt (`steps`: the reply stopped at its step limit). */
+  onContinue: (kind: 'cut' | 'steps') => void
   canContinue: boolean
   /** Cohort progress strip's Stop: the same handler the composer uses. */
   onStop?: () => void
@@ -1135,8 +1142,8 @@ function AssistantTurn({
   /** One reply: its first message and the continuation replies joined to it. */
   turn: DisplayTurn
   conversationId: string | null
-  /** Set only on the latest assistant reply; shown when it was cut off. */
-  onContinue?: () => void
+  /** Set only on the latest assistant reply; shown when it was cut off or ran out of steps. */
+  onContinue?: (kind: 'cut' | 'steps') => void
   canContinue?: boolean
 }) {
   const navigate = useNavigate()
@@ -1198,7 +1205,15 @@ function AssistantTurn({
         {last.truncated && onContinue && (
           <div className="chat-cutoff" role="status">
             <span>This reply was cut off at the output limit.</span>
-            <button type="button" onClick={onContinue} disabled={!canContinue}>
+            <button type="button" onClick={() => onContinue('cut')} disabled={!canContinue}>
+              Continue
+            </button>
+          </div>
+        )}
+        {(last.out_of_steps || last.stop_reason === 'out_of_steps') && onContinue && (
+          <div className="chat-cutoff" role="status">
+            <span>This reply stopped at the step limit. What it had so far was kept.</span>
+            <button type="button" onClick={() => onContinue('steps')} disabled={!canContinue}>
               Continue
             </button>
           </div>

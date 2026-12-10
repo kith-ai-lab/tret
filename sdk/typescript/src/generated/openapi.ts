@@ -5644,6 +5644,11 @@ export interface components {
              * @default false
              */
             continuation: boolean;
+            /**
+             * Continue Steps
+             * @default false
+             */
+            continue_steps: boolean;
             /** Document Ids */
             document_ids?: string[];
             /** Model Override */

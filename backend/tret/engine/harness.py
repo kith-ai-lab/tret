@@ -199,6 +199,9 @@ STOP_DEGENERATE = "degenerate_output"
 # ENGINE_NUDGE_KEY value for the HTML repair nudge (R13), beside the ones in
 # services/transcript.py.
 NUDGE_HTML_REPAIR = "html_repair"
+# Chat runs: two steps left before the step limit, so write the answer now.
+NUDGE_LAST_STEPS = "last_steps"
+LAST_STEPS_REMAINING = 2
 # Optional per-run output-token budget, set as model_policy["max_run_output_tokens"].
 # Soft: crossing it asks the model to finalize now. Hard stop at this multiple of
 # it, so a model that ignores the instruction still cannot run away.
@@ -2387,6 +2390,7 @@ class HarnessEngine:
         total_usage = Usage()
         nudged = False
         budget_nudged = False
+        last_steps_nudged = False
         # R10/R13/R25 loop state. `repair_pending` is "grounding"/"html" from the
         # moment a repair nudge is appended until the NEXT provider call has been
         # booked, so that call's tokens land in guardrails["overhead"].
@@ -3640,6 +3644,30 @@ class HarnessEngine:
             if self._is_cancelled(run.id):
                 run.status = "cancelled"
                 break
+
+            # Chat only: when two steps are left, say so once, so the reply and the
+            # deliverable get written instead of the run ending on another lookup.
+            # `>=` with a flag, not `==`: an iteration that leaves early (a repair
+            # re-reply) must not skip the note for the rest of the run.
+            if (
+                run.task_type == "chat"
+                and not last_steps_nudged
+                and max_iterations > LAST_STEPS_REMAINING
+                and max_iterations - LAST_STEPS_REMAINING <= iteration < max_iterations
+            ):
+                last_steps_nudged = True
+                steps_left = max_iterations - iteration  # `iteration` counts from 1
+                messages.append(
+                    Msg(
+                        role="user",
+                        content=(
+                            f"STEP LIMIT NEAR: you have {steps_left} step{'s' if steps_left != 1 else ''} "
+                            "left before this run stops. Do not start new lookups. Write your answer "
+                            "now and draft or save the deliverable with what you already have."
+                        ),
+                        meta={ENGINE_NUDGE_KEY: NUDGE_LAST_STEPS},
+                    )
+                )
 
             # Soft output budget: ask for the terminal action once, then let the
             # hard stop above deal with a model that keeps going anyway.

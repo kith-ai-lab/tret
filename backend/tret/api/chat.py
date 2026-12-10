@@ -283,7 +283,18 @@ class SendMessageBody(BaseModel):
     # off at the output limit: the run gets no tools and a short instruction,
     # and both stored messages are marked `"continuation": true`.
     continuation: bool = False
+    # True when the previous reply stopped at the step limit: unlike
+    # `continuation`, the run keeps its tools and the reply is its own message.
+    continue_steps: bool = False
 
+
+STEPS_CONTINUATION_INSTRUCTION = (
+    "[Your previous run stopped at its step limit before it finished. Continue the same task. "
+    "The tool results from that run are no longer visible to you: re-read only the files or "
+    "pages you need for the figures you will state, and do not repeat lookups you do not need. "
+    "Files it drafted under that reply still exist; build on them rather than starting again. "
+    "Finish the answer and save or draft the deliverable.]"
+)
 
 CONTINUATION_INSTRUCTION = (
     "[Your previous reply was cut off at the output limit. Continue exactly where it "
@@ -311,6 +322,7 @@ def _run_task_input(
     model_override: str | None,
     objective: str | None,
     continuation: bool = False,
+    continue_steps: bool = False,
 ) -> dict:
     """The task_input for one chat turn's delegated run.
 
@@ -327,6 +339,10 @@ def _run_task_input(
         task_input["message"] = f"{text}\n\n{CONTINUATION_INSTRUCTION}"
         task_input["_no_tools"] = True
         task_input["_continuation"] = True
+    elif continue_steps:
+        # Tools stay on: the model picks the task back up where the step limit stopped it.
+        task_input["message"] = f"{text}\n\n{STEPS_CONTINUATION_INSTRUCTION}"
+        task_input["_continuation_steps"] = True
     return task_input
 
 
@@ -767,6 +783,7 @@ async def _enrich_messages(db: AsyncSession, conv: Conversation) -> list[dict]:
             m.setdefault("stop_reason", None)
             m.setdefault("guardrails", None)
         m["truncated"] = m.get("stop_reason") == "max_tokens"
+        m["out_of_steps"] = m.get("stop_reason") == "out_of_steps"
         m["analysis_runs"] = analysis.get(rid, [])
         m["saved_files"] = saved.get(rid, [])
         m["drafted_files"] = drafted.get(rid, [])
@@ -788,6 +805,18 @@ def _saved_file_status(f: Finding, upload: dict) -> str:
     return "pending_approval"
 
 
+def _save_key(payload: dict) -> str | None:
+    source = payload.get("source") or {}
+    doc_id = payload.get("document_id") or (
+        source.get("document_id") if source.get("kind") == "document" else None
+    )
+    if doc_id:
+        return f"doc:{doc_id}"
+    if payload.get("message") is not None and payload.get("fence") is not None:
+        return f"block:{payload['message']}:{payload['fence']}"
+    return None
+
+
 def _saved_file(f: Finding) -> dict:
     """One `connected_write` finding as the chat chip needs it. Read
     defensively: `upload` is None until the write happens and the `audit`
@@ -798,7 +827,10 @@ def _saved_file(f: Finding) -> dict:
     filename = payload.get("filename")
     path = upload.get("path") or upload.get("target_path")
     if not path and filename:
-        parts = [payload.get("target_path"), payload.get("relative_dir"), filename]
+        # The same path a connected write uses (services/connections.py): the
+        # target folder, then `tret/`, then the file name (which already carries
+        # any relative_dir). Never the folder root.
+        parts = [payload.get("target_path"), "tret", filename]
         path = "/".join(str(p).strip("/") for p in parts if p)
     return {
         "finding_id": str(f.id),
@@ -819,6 +851,10 @@ def _saved_file(f: Finding) -> dict:
         "fence": payload.get("fence"),
         # A drafted file (draft_file) this save came from, and a member's own edit.
         "document_id": payload.get("document_id"),
+        # What this attempt is a save OF, so a failed attempt can be matched with a
+        # later one that saved the same thing: the drafted file (a chat save keeps it
+        # in `document_id`, an agent's proposal in `source`), else the reply's block.
+        "save_key": _save_key(payload),
         "edited": bool(payload.get("edited_by_member")),
     }
 
@@ -937,6 +973,7 @@ async def start_chat_turn(
     model_override: str | None = None,
     objective: str | None = None,
     continuation: bool = False,
+    continue_steps: bool = False,
     draining: bool = False,
     on_created=None,
 ) -> uuid.UUID:
@@ -966,7 +1003,7 @@ async def start_chat_turn(
     # api/runs.py; documents carry no workspace_id of their own). Validated
     # before the 409 check / row lock so a rejected send writes nothing.
     # A continuation carries no attachments: it only asks the model to carry on.
-    document_ids = [] if continuation else list(dict.fromkeys(document_ids))
+    document_ids = [] if continuation or continue_steps else list(dict.fromkeys(document_ids))
     attached_docs: list[Document] = []
     if document_ids:
         found = (
@@ -1021,6 +1058,7 @@ async def start_chat_turn(
             model_override,
             objective,
             continuation,
+            continue_steps,
         ),
         created_by=user.id,
         document_ids=document_ids,
@@ -1075,6 +1113,7 @@ async def send_message(
             db, user=user, workspace=ctx, conversation_id=conversation_id, text=body.text,
             document_ids=body.document_ids, model_override=body.model_override,
             objective=body.objective, continuation=body.continuation,
+            continue_steps=body.continue_steps,
             draining=lifecycle.is_draining(request.app),
         )
     except ChatBusyError as busy:
@@ -1235,6 +1274,7 @@ def _assistant_message(run: Run) -> dict:
         # Persisted here and refreshed from the run on every GET.
         "stop_reason": run.stop_reason,
         "truncated": run.stop_reason == "max_tokens",
+        "out_of_steps": run.stop_reason == "out_of_steps",
         "guardrails": run.guardrails,
         **({"continuation": True} if run.task_input.get("_continuation") else {}),
     }

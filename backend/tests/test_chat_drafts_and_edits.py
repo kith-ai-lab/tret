@@ -469,3 +469,13 @@ def test_cohort_guidance_builds_long_files_in_parts_with_helpers_gathering_facts
     assert context_module.COHORT_GUIDANCE_NO_ANALYSIS != g  # the Numbers replace still matches
     assert "run_analysis" not in context_module.COHORT_GUIDANCE_NO_ANALYSIS
     assert "Decks and brand." in g and "Illustrative figures." in g
+
+
+def test_cohort_guidance_limits_helpers_and_rechecks_earlier_turns():
+    # Ben 2026-12-10: a $0.88 helper on a short prompt; a long session that
+    # repeated findings its earlier turns never retrieved (chat history carries
+    # earlier replies but not their tool results).
+    g = context_module.COHORT_GUIDANCE
+    assert "Helpers cost the member money." in g and "at least three independent parts" in g
+    assert "Earlier turns." in g and "read the file or page again in this turn" in g
+    assert "Earlier turns." in context_module.COHORT_GUIDANCE_NO_ANALYSIS

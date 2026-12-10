@@ -168,3 +168,119 @@ async def test_smtp_mode_failure_does_not_raise(monkeypatch):
 
     assert result.sent is False
     assert "refused" in result.detail
+
+
+# ── send_email (generic) ─────────────────────────────────────────────────────
+async def test_send_email_off_mode_is_a_noop(monkeypatch):
+    monkeypatch.delenv("TRET_EMAIL_MODE", raising=False)
+    get_settings.cache_clear()
+    result = await mailer.send_email(TO, "subject", "body")
+    assert result.sent is False
+
+
+async def test_send_email_resend_posts_subject_and_text(monkeypatch):
+    _configure_resend(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        route = respx_mock.post("https://api.resend.com/emails").mock(
+            return_value=httpx.Response(200, json={"id": "x"})
+        )
+        result = await mailer.send_email(TO, "Hello", "Plain body")
+    assert result.sent is True
+    payload = route.calls.last.request.read().decode()
+    assert "Hello" in payload and "Plain body" in payload
+
+
+async def test_send_email_never_raises(monkeypatch):
+    _configure_resend(monkeypatch)
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(mailer, "_send_via_resend", boom)
+    result = await mailer.send_email(TO, "s", "t")
+    assert result.sent is False
+
+
+# ── operator notifications ───────────────────────────────────────────────────
+def test_operator_recipients_parses_strips_and_dedupes(monkeypatch):
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", " a@x.com, b@x.com ,,A@x.com,c@x.com ")
+    get_settings.cache_clear()
+    assert mailer.operator_recipients() == ["a@x.com", "b@x.com", "c@x.com"]
+
+
+def test_operator_recipients_empty_by_default(monkeypatch):
+    monkeypatch.delenv("TRET_OPERATOR_NOTIFY_TO", raising=False)
+    get_settings.cache_clear()
+    assert mailer.operator_recipients() == []
+
+
+async def _record_sends(monkeypatch) -> list[tuple[str, str, str]]:
+    sent: list[tuple[str, str, str]] = []
+
+    async def fake(to, subject, text):
+        sent.append((to, subject, text))
+        return mailer.SendResult(sent=True)
+
+    monkeypatch.setattr(mailer, "send_email", fake)
+    return sent
+
+
+async def test_notify_sends_one_mail_per_recipient(monkeypatch):
+    sent = await _record_sends(monkeypatch)
+    monkeypatch.setenv("TRET_EMAIL_MODE", "resend")
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", "a@x.com,b@x.com")
+    get_settings.cache_clear()
+    mailer.notify_operators_soon("Subj", "Body")
+    await mailer.drain_operator_notifications()
+    assert sorted(s[0] for s in sent) == ["a@x.com", "b@x.com"]
+    assert all(s[1] == "Subj" and s[2] == "Body" for s in sent)
+
+
+async def test_notify_is_a_noop_without_recipients(monkeypatch):
+    sent = await _record_sends(monkeypatch)
+    monkeypatch.setenv("TRET_EMAIL_MODE", "resend")
+    monkeypatch.delenv("TRET_OPERATOR_NOTIFY_TO", raising=False)
+    get_settings.cache_clear()
+    mailer.notify_operators_soon("Subj", "Body")
+    await mailer.drain_operator_notifications()
+    assert sent == []
+
+
+async def test_notify_is_a_noop_when_email_mode_off(monkeypatch):
+    sent = await _record_sends(monkeypatch)
+    monkeypatch.delenv("TRET_EMAIL_MODE", raising=False)
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", "a@x.com")
+    get_settings.cache_clear()
+    mailer.notify_operators_soon("Subj", "Body")
+    await mailer.drain_operator_notifications()
+    assert sent == []
+
+
+async def test_notify_never_raises_even_if_the_transport_does(monkeypatch):
+    async def boom(*_a, **_k):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(mailer, "send_email", boom)
+    monkeypatch.setenv("TRET_EMAIL_MODE", "resend")
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", "a@x.com")
+    get_settings.cache_clear()
+    mailer.notify_operators_soon("Subj", "Body")
+    await mailer.drain_operator_notifications()  # must not raise
+
+
+def test_notify_without_a_running_loop_does_not_raise(monkeypatch):
+    monkeypatch.setenv("TRET_EMAIL_MODE", "resend")
+    monkeypatch.setenv("TRET_OPERATOR_NOTIFY_TO", "a@x.com")
+    get_settings.cache_clear()
+    mailer.notify_operators_soon("Subj", "Body")
+
+
+def test_clean_subject_flattens_line_breaks_and_caps_length():
+    from tret.services.mailer import SUBJECT_MAX_CHARS, clean_subject
+
+    assert clean_subject("[Tret] Payment received: $5.00 USD — Acme\r\nBcc: x@example.com") == (
+        "[Tret] Payment received: $5.00 USD — Acme Bcc: x@example.com"
+    )
+    assert clean_subject("a\tb\x00c") == "a b c"
+    long = clean_subject("x" * 500)
+    assert len(long) == SUBJECT_MAX_CHARS and long.endswith("…")

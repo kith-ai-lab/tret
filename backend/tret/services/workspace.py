@@ -244,8 +244,8 @@ async def _install_configured_packs(db: AsyncSession, workspace_id, project_id) 
 # a subagent reading a folder ran out of its 12 steps). Boot upgrades an
 # existing harness row ONLY where a value still equals the old seeded default,
 # so an admin-edited row is never touched.
-CHAT_HARNESS_LOOP_CONFIG = {"max_iterations": 16, "max_output_tokens": 16384, "temperature": 0.3}
-CHAT_HARNESS_LOOP_UPGRADES = {"max_output_tokens": (4096, 16384)}
+CHAT_HARNESS_LOOP_CONFIG = {"max_iterations": 24, "max_output_tokens": 16384, "temperature": 0.3}
+CHAT_HARNESS_LOOP_UPGRADES = {"max_iterations": (16, 24), "max_output_tokens": (4096, 16384)}
 SUBAGENT_HARNESS_LOOP_CONFIG = {
     "max_iterations": 30,
     "max_output_tokens": 8192,

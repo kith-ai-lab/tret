@@ -62,6 +62,20 @@ for what to check on an existing install.
 
 ### Added
 
+- **Operator email on every new sign-up.** With `TRET_OPERATOR_NOTIFY_TO` set (comma-separated
+  addresses) and email sending on, the operator gets one plain-text email for each account created
+  through OIDC sign-in: email, name, sign-in method, workspace and time. Returning and email-linked
+  users send nothing, and a failed send never fails the login. The mailer gains a generic
+  `send_email` and `notify_operators_soon` that a billing extension can reuse.
+- **"Create account" on the sign-in page.** When OIDC is configured the page offers "Create account"
+  beside the sign-in button. It goes to the same login with `signup=1`, which becomes Auth0's
+  `screen_hint=signup`. In the cohort edition the two buttons come first ("Log in or create an
+  account") and the password form sits behind "Sign in with email and password".
+- **Continue after the step limit.** A chat reply that stopped at its step limit offers Continue,
+  which runs the same task again with its tools and the conversation so far (unlike the output-limit
+  Continue, which has no tools). Two steps before the limit a chat run is told to write its answer
+  and draft the deliverable, and cohort autosave saves an out-of-steps reply's drafts.
+
 - **A `calculate` tool makes totals traceable.** Plain arithmetic (`+ - * / **`, `sum`, `min`,
   `max`, `abs`, `round`, `mean`) on exact decimals, with no code execution. The number check
   accepts the result only when every operand is a figure already retrieved or given in the run
@@ -548,6 +562,14 @@ for what to check on an existing install.
 
 ### Changed
 
+- **Chat step limit 16 → 24.** New chat agents start at 24 steps, and boot moves an existing chat
+  agent from exactly 16 to 24 (any other value an admin set is left alone).
+- **Cohort guidance: fewer helpers, re-read earlier turns.** Helpers are for work with three or more
+  independent parts, one narrow brief each; a single lookup or short question is done without them.
+  Chat history carries earlier replies but not their tool results, so the model is told to re-read
+  a file or page before relying on a finding from an earlier turn, and to correct an earlier reply
+  no source supports.
+
 - **Cohort: long deliverables are built in parts.** The cohort guidance now says anything over about
   1,500 words or with several sections is written with `draft_file` (create, then one section per
   append) and never into the reply, and that helpers (`delegate_parallel`) gather the facts for
@@ -698,6 +720,12 @@ for what to check on an existing install.
   carries the same warning.
 
 ### Fixed
+
+- **"Save to folder: problem" no longer shows when a retry saved the file.** A failed save attempt
+  counts only if no later attempt at the same file or block uploaded. A failed attempt's path is
+  shown in the folder's `tret/` subfolder, where every save goes, not at the folder root.
+- **Streamed text no longer runs together across steps.** Text before and after a tool call is
+  separated by a blank line in the live reply ("folder.Let me look" before).
 
 - **The number check counts sources read earlier in the conversation.** Tool results from earlier
   turns of the same conversation (up to 20 turns, 1,000,000 characters) are evidence under the

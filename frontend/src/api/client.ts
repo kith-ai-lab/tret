@@ -1737,6 +1737,8 @@ export interface ChatMessage {
   stop_reason?: string | null
   /** Learning round (R01): the reply was cut off at the output limit. */
   truncated?: boolean
+  /** The run stopped at its step limit (stop_reason "out_of_steps"): Continue picks it back up. */
+  out_of_steps?: boolean
   /** Learning round (R08/R26): unvetted/vetted analysis calls behind this reply. */
   analysis_runs?: ChatAnalysisRun[]
   /** Learning round (R24): files this reply saved to a connected folder. */
@@ -1804,6 +1806,9 @@ export interface ChatSavedFile {
   fence?: number | null
   /** Set when the save came from a drafted file. */
   document_id?: string | null
+  /** What this attempt saves (a drafted file or a reply block), for matching a failed
+   *  attempt with a later one that saved the same thing. Null when unknown. */
+  save_key?: string | null
   /** A member's edit saved as the next version. */
   edited?: boolean
 }
@@ -5584,6 +5589,8 @@ export const api = {
       document_ids?: string[]
       /** The Continue button: this turn finishes the previous, cut-off reply. */
       continuation?: boolean
+      /** The step-limit Continue: same task, tools kept. */
+      continue_steps?: boolean
     } = {},
   ) =>
     request<{ run_id: string; conversation_id: string }>(`/chat/${id}/messages`, {
@@ -5594,6 +5601,7 @@ export const api = {
         // Sent only when there is something to attach.
         document_ids: overrides.document_ids?.length ? overrides.document_ids : undefined,
         continuation: overrides.continuation ? true : undefined,
+        continue_steps: overrides.continue_steps ? true : undefined,
       },
     }),
 

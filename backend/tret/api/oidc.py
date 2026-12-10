@@ -61,8 +61,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import secrets
 import time
+import uuid
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -76,9 +79,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tret.api.auth import _issue_session
 from tret.config import get_settings
 from tret.db.engine import get_db
+from tret.db.models import Workspace
 from tret.net import EgressDenied, build_client
 from tret.net.policy import MODE_OFF, MODE_ON, VERIFY_NONE, ClassPolicy
+from tret.services import mailer
 from tret.services.identity import match_or_provision
+
+log = logging.getLogger("tret.oidc")
 
 router = APIRouter(prefix="/api/auth/oidc", tags=["auth"])
 
@@ -282,7 +289,9 @@ def _b64url(raw: bytes) -> str:
 
 
 @router.get("/login")
-async def oidc_login(request: Request, next: str = Query(default="/")):
+async def oidc_login(
+    request: Request, next: str = Query(default="/"), signup: bool = Query(default=False)
+):
     settings = get_settings()
     if not (settings.oidc_issuer and settings.oidc_client_id):
         raise HTTPException(503, "OIDC login is not configured")
@@ -314,6 +323,10 @@ async def oidc_login(request: Request, next: str = Query(default="/")):
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
     }
+    if signup:
+        # Auth0's standard hint to open its hosted page on the sign-up tab;
+        # other OIDC providers ignore unknown authorize params.
+        params["screen_hint"] = "signup"
     response = RedirectResponse(f"{metadata['authorization_endpoint']}?{urlencode(params)}")
     response.set_cookie(
         SID_COOKIE,
@@ -325,6 +338,39 @@ async def oidc_login(request: Request, next: str = Query(default="/")):
         path="/api/auth/oidc",
     )
     return response
+
+
+def _signin_method(sub: str, issuer: str) -> str:
+    """`google-oauth2` / `auth0` / `waad` from an Auth0-style `sub`
+    (`<connection>|<id>`); otherwise the issuer's host."""
+    if "|" in sub:
+        return sub.split("|", 1)[0]
+    return urlsplit(issuer if "//" in issuer else f"//{issuer}").hostname or issuer
+
+
+async def _notify_new_signup(
+    db: AsyncSession, user, wid: uuid.UUID | None, *, sub: str, issuer: str
+) -> None:
+    """Tell the operator(s) a brand-new account just signed up. Fire-and-forget
+    and never raises — a notification must not fail a login. No secrets or
+    tokens go in the body."""
+    try:
+        if not mailer.operator_recipients():
+            return
+        workspace = await db.get(Workspace, wid) if wid is not None else None
+        lines = [
+            f"Email: {user.email}",
+            f"Name: {user.display_name}",
+            f"Sign-in method: {_signin_method(sub, issuer)}",
+            f"Workspace: {workspace.name if workspace is not None else '(none)'}",
+            f"Time (UTC): {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}",
+        ]
+        app_url = get_settings().app_url.strip()
+        if app_url:
+            lines.append(f"App: {app_url}")
+        mailer.notify_operators_soon(f"[Tret] New sign-up: {user.email}", "\n".join(lines))
+    except Exception:  # noqa: BLE001
+        log.exception("new sign-up notification failed")
 
 
 @router.get("/callback")
@@ -469,9 +515,12 @@ async def oidc_callback(
     email_verified = claims.get("email_verified") in (True, "true")
     display_name = claims.get("name") or ""
 
-    user, wid = await match_or_provision(
+    user, wid, created = await match_or_provision(
         db, sub=sub, email=email, email_verified=email_verified, display_name=display_name
     )
+    if created:
+        # match_or_provision has committed the new user by now (see its docstring).
+        await _notify_new_signup(db, user, wid, sub=sub, issuer=settings.oidc_issuer)
 
     response = RedirectResponse(next_path, status_code=302)
     _issue_session(response, user, wid=wid, request=request)
