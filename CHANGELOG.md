@@ -69,8 +69,10 @@ for what to check on an existing install.
   `send_email` and `notify_operators_soon` that a billing extension can reuse.
 - **"Create account" on the sign-in page.** When OIDC is configured the page offers "Create account"
   beside the sign-in button. It goes to the same login with `signup=1`, which becomes Auth0's
-  `screen_hint=signup`. In the cohort edition the two buttons come first ("Log in or create an
-  account") and the password form sits behind "Sign in with email and password".
+  `screen_hint=signup`. In the cohort edition the page shows only the two buttons ("Log in or
+  create an account"). The password form, kept for the bootstrap admin, opens at
+  `/login?password` and nothing links to it. Auth0's Classic login page opens on Sign Up only if
+  its template sets Lock's `initialScreen` from `config.extraParams.screen_hint`.
 - **Continue after the step limit.** A chat reply that stopped at its step limit offers Continue,
   which runs the same task again with its tools and the conversation so far (unlike the output-limit
   Continue, which has no tools). Two steps before the limit a chat run is told to write its answer
