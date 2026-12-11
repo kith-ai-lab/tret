@@ -564,6 +564,14 @@ for what to check on an existing install.
 
 ### Changed
 
+- **Footprint anchors updated for OpenAI's measured figures.** OpenAI's December 2026 report
+  (median 0.33 Wh, mean 2.9 Wh per ChatGPT or Codex query, July 2026) is added to
+  `EXTERNAL_ANCHORS` and to the anchor tables in `docs/emissions-methodology.md` and
+  `docs/water-methodology.md`, replacing the unsourced 0.34 Wh "average query" from June 2025.
+  The training exclusion note now cites their 2.43 Wh per query pretraining figure. No factor or
+  default changes: the report's implied PUE, site WUE and grid factors sit inside tret's bands,
+  and it gives no per-token data to test the class ladder.
+
 - **Chat step limit 16 → 24.** New chat agents start at 24 steps, and boot moves an existing chat
   agent from exactly 16 to 24 (any other value an admin set is left alone).
 - **Cohort guidance: fewer helpers, re-read earlier turns.** Helpers are for work with three or more

@@ -486,13 +486,23 @@ EMBODIED_REFERENCE = {
 # A number whose value is set by an unobservable free parameter is not an
 # estimate, so tret reports it as an explicit exclusion instead of picking a
 # point in a 10,000x range.
+# OpenAI's Dec 2026 report is the first provider disclosure: 2.43 Wh/query of
+# pretraining for one unnamed flagship as of 2026-10-07, falling 34% month over
+# month as the model keeps serving. That is the same size as their mean
+# inference query (2.9 Wh), so the exclusion is material, not a rounding error;
+# it is also a moving number for one model, which OpenAI itself says not to add
+# to inference figures.
 TRAINING_AMORTIZATION_EXCLUDED = (
     "Excluded. Published per-query training amortizations span ~0.0001 to ~1.8 "
     "gCO2e/query — four orders of magnitude — driven almost entirely by the "
     "assumed number of queries a model serves over its life, which providers do "
     "not disclose. Including it would require the provider's total training "
     "energy, its grid mix at training time, and a defensible lifetime query "
-    "count; tret has none of the three. Inference only."
+    "count; tret has none of the three. The one provider figure published so "
+    "far (OpenAI, Dec 2026: 2.43 Wh/query of pretraining for one flagship, "
+    "still falling as the model serves more queries) is comparable to that "
+    "provider's mean inference query, so this exclusion is not negligible. "
+    "Inference only."
 )
 
 # ── uncertainty ──────────────────────────────────────────────────────────────
@@ -558,6 +568,26 @@ EXTERNAL_ANCHORS = (
             "accelerator 58%, host CPU/DRAM 25%, idle and reserve capacity 10%, "
             "data-centre overhead 8%; excludes embodied hardware; carbon is "
             "market-based"
+        ),
+    },
+    {
+        "name": "OpenAI, median ChatGPT or Codex query",
+        "energy_wh": 0.33,
+        "co2e_g": 0.15,
+        "water_ml": 0.002,
+        "source": "OpenAI, Inference Water and Energy Use (Chun et al.)",
+        "url": "https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf",
+        "date": "2026-12-09",
+        "scope": (
+            "July 2026, 0.1% query sample over 27% of inference capacity; site IT "
+            "energy (GPUs, CPUs, memory, networking, idle and spare capacity) times "
+            "PUE; a query includes every inference request it triggers, text, image "
+            "and audio. Heavily skewed: mean 2.9 Wh (2.5 Wh IT), 90th percentile "
+            "2.7 Wh. water_ml is on-site only (mean 0.97 mL); grid water at U.S. "
+            "sites is 0.91 mL median and 11 mL mean, or 0.55 and 5.7 mL with hydro "
+            "evaporation excluded. Carbon is U.S. sites only, location-based (mean "
+            "1.5 g). Excludes API traffic, training, and embodied hardware; "
+            "methodology reviewed externally, results not independently verified"
         ),
     },
     {
