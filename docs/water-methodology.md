@@ -280,7 +280,7 @@ interval.
 | disclosure | energy | water | boundary | what tret should show |
 |---|---:|---:|---|---|
 | Google, median Gemini Apps text prompt, May 2025 ([blog](https://cloud.google.com/blog/products/infrastructure/measuring-the-environmental-impact-of-ai-inference), [arXiv:2508.15734](https://arxiv.org/abs/2508.15734)) | 0.24 Wh | 0.26 mL | on-site cooling only, consumption; 1.15 L/kWh × IT energy | tret's *on-site* part should be the same order, lower because the default WUE is about a third of Google's |
-| OpenAI, average ChatGPT query, June 2025 ([post](https://blog.samaltman.com/the-gentle-singularity)) | 0.34 Wh | 0.000085 gal ≈ 0.32 mL | not stated | ≈ 0.95 mL/Wh, which looks like on-site only; not usable as an anchor for the total |
+| OpenAI, ChatGPT or Codex query, July 2026 ([report](https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf), Dec 2026). Supersedes the unsourced 0.34 Wh / 0.32 mL "average query" from June 2025 | median 0.33 Wh; mean 2.9 Wh (2.5 Wh IT) | on-site: median 0.002 mL, mean 0.97 mL. Grid, U.S. sites: median 0.91 mL, mean 11 mL; with hydro evaporation excluded, 0.55 and 5.7 mL | consumption; site WUE or water bills × IT energy for on-site, hourly balancing-authority factors (LBNL Water IMPACT) × facility energy for grid; excludes API traffic, training and hardware | at the mean, tret's on-site and off-site parts should both land close to OpenAI's (worked check below); the median on-site figure is a closed-loop site and tret's fleet-average WUE will be far above it |
 | Mistral Large 2, 400-token Le Chat response, July 2025 ([post](https://mistral.ai/news/our-contribution-to-a-global-environmental-standard-for-ai)) | not given | 45 mL | full lifecycle, consumption: training, inference, hardware manufacturing, end-user devices | an upper reference; tret excludes training and hardware, so its total should be well below this |
 
 Worked check with the shipped defaults at Google's energy (0.24 Wh facility,
@@ -288,6 +288,17 @@ PUE 1.09 → 0.22 Wh IT): on-site 0.22 × 0.375 = 0.08 mL; off-site
 0.24 × 4.81 = 1.15 mL; total ≈ 1.2 mL. On-site is lower than Google's 0.26 mL
 because of the WUE difference. Off-site is about 14 times on-site, which is why
 a cooling-only figure is a large understatement.
+
+Worked check at OpenAI's mean query (2.5 Wh IT, 2.9 Wh facility): on-site
+2.5 × 0.375 = 0.94 mL against their 0.97 mL, which implies a fleet WUE of about
+0.39 L/kWh IT. Off-site 2.9 × 4.81 = 13.9 mL against their 11 mL, which implies
+about 3.8 L/kWh on the U.S. grid; the shipped USA country factor is 3.14 and the
+world default is 4.81. Both differences are far inside the band. OpenAI's
+hydro-excluded variant (5.7 mL, about 2.0 L/kWh) is a reminder that the 4.81
+default allocates reservoir evaporation to hydropower in full; a reader who
+rejects that allocation should expect roughly half the off-site figure. The
+implied ratios are derived here from the published means, not stated in the
+report.
 
 Anthropic has published no water figure.
 

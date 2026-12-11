@@ -1136,6 +1136,16 @@ at training time, and a defensible lifetime query count. Tret has none of the
 three, so it reports training as an explicit exclusion with a value of `0.0` and
 confidence `excluded`, rather than picking a point in a 10,000x range.
 
+The exclusion is not small. OpenAI's December 2026 report
+([PDF](https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf)) is the
+first provider disclosure: **2.43 Wh per query** of pretraining energy for one
+unnamed flagship model as of 7 October 2026, about the same as their mean
+inference query (2.9 Wh). It is also a moving number, falling 34% month over
+month as the model serves more queries, and OpenAI recommends against adding it
+to inference figures. Tret keeps training out of the total for the same reason,
+but a reader should assume the true lifecycle figure is materially higher than
+the inference-only one.
+
 ### Cloud embodied hardware is not counted
 
 It sits inside the purchased service (Category 1) and tret has no basis for
@@ -1182,6 +1192,7 @@ than validate the ladder.
 | source | figure | scope |
 |---|---|---|
 | Google, median Gemini text prompt ([arXiv:2508.15734](https://arxiv.org/abs/2508.15734), 21 Aug 2025) | 0.24 Wh, 0.03 gCO2e, 0.26 mL water | accelerator 58%, host CPU/DRAM 25%, idle/reserve 10%, DC overhead 8%; excludes embodied; **market-based** carbon |
+| OpenAI, ChatGPT or Codex query, July 2026 ([report](https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf), 9 Dec 2026) | median 0.33 Wh, 0.15 gCO2e, 0.002 mL on-site water; mean 2.9 Wh, 1.5 gCO2e, 0.97 mL; 90th percentile 2.7 Wh | site IT energy (GPUs, CPUs, memory, networking, idle and spare capacity) × PUE, over 27% of inference capacity; a query includes every request it triggers, including image and audio; carbon is U.S. sites only, **location-based**; excludes API traffic, training and embodied; methodology reviewed, results not independently verified |
 | Mistral, 400-token Le Chat response (22 Jul 2025) | 1.14 gCO2e, 45 mL water | ISO 14040/44 + GHG Protocol Product Standard, reviewed by Carbone 4 / ADEME; **includes** training amortization and embodied |
 | Anthropic | *nothing published* | — |
 
@@ -1192,6 +1203,15 @@ Reading these honestly:
   own stack. Same order, on the conservative side. Note Google's number is
   market-based carbon, so its 0.03 gCO2e is not comparable with tret's
   location-based figure at all.
+- Against OpenAI, the facility factors line up. Their means imply a PUE of about
+  1.16 (2.9 Wh total over 2.5 Wh IT; tret's cloud default is 1.2) and a grid
+  intensity of about 517 gCO2e/kWh at U.S. sites (1.5 g over 2.9 Wh; tret's
+  default is 458.49). These ratios are derived here from the published means,
+  not stated in the report. The report gives no per-token or per-model figures,
+  so it **does not test the class ladder**. What it does show is the shape of
+  the distribution: the mean is nine times the median and sits above the 90th
+  percentile, so a per-query average says little about any one run. That is the
+  case for per-run accounting from token counts.
 - Against Mistral, tret's figure for a comparable response is *lower*, and the
   reason is scope: Mistral's 1.14 gCO2e includes training amortization and
   embodied hardware, both of which tret excludes.
