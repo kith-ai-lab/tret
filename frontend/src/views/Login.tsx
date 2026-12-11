@@ -17,9 +17,10 @@ import { api } from '../api/client'
  *  Whenever SSO is available there is also a "Create account" button: the
  *  same login URL with `signup=1`, which the server turns into Auth0's
  *  `screen_hint=signup` so the hosted page opens on its sign-up tab. In the
- *  cohort edition the two SSO buttons come first ("Log in or create an
- *  account") and the password form hides behind a text toggle — a bootstrap
- *  admin still uses it, so it must keep working.
+ *  cohort edition the two SSO buttons are the whole page ("Log in or create
+ *  an account"): members only ever sign in through SSO. The password form is
+ *  still there for the bootstrap admin, but only at `/login?password` — no
+ *  link points to it, so members never see a second way in.
  *
  *  A failed config fetch falls back to the password form: a broken /config
  *  endpoint must never be the thing that locks every user out of signing in.
@@ -32,7 +33,6 @@ export function Login({ onLogin }: { onLogin: () => void }) {
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [showEmailForm, setShowEmailForm] = useState(false)
 
   const configQuery = useQuery({
     queryKey: ['auth-config'],
@@ -62,12 +62,17 @@ export function Login({ onLogin }: { onLogin: () => void }) {
   const ssoUrl = configQuery.data?.oidc_login_url ?? null
   const showPassword = mode !== 'oidc'
   const showSso = mode !== 'password' && !!ssoUrl
-  const next = `${location.pathname}${location.search}`
+  const params = new URLSearchParams(location.search)
+  const passwordRequested = params.has('password')
+  params.delete('password')
+  const query = params.toString()
+  const next = `${location.pathname}${query ? `?${query}` : ''}`
   const cohort = configQuery.data?.edition === 'cohort'
-  // Cohort leads with SSO and tucks the password form behind a toggle; with no
-  // SSO there is nothing to lead with, so the form stays visible.
+  // Cohort shows only the SSO buttons; the password form appears for an admin
+  // who opens /login?password. With no SSO there is nothing to lead with, so
+  // the form stays visible.
   const ssoFirst = cohort && showSso
-  const formVisible = showPassword && (!ssoFirst || showEmailForm)
+  const formVisible = showPassword && (!ssoFirst || passwordRequested)
   const goSso = (signup: boolean) => {
     window.location.href = `${ssoUrl}?next=${encodeURIComponent(next)}${signup ? '&signup=1' : ''}`
   }
@@ -100,25 +105,6 @@ export function Login({ onLogin }: { onLogin: () => void }) {
 
         {ssoFirst && ssoButtons}
 
-        {ssoFirst && showPassword && !showEmailForm && (
-          <div style={{ marginTop: 16, textAlign: 'center' }}>
-            <button
-              type="button"
-              className="mono-label"
-              style={{
-                background: 'none',
-                border: 'none',
-                padding: 0,
-                cursor: 'pointer',
-                textDecoration: 'underline',
-              }}
-              onClick={() => setShowEmailForm(true)}
-            >
-              Sign in with email and password
-            </button>
-          </div>
-        )}
-
         {ssoFirst && formVisible && (
           <div className="login-divider">
             <span>or</span>
@@ -134,7 +120,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 autoComplete="username"
-                autoFocus={!ssoFirst || showEmailForm}
+                autoFocus
                 required
               />
             </div>
