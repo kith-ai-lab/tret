@@ -1,0 +1,20 @@
+# Claude Approvals policy (kith-factory starter, docs/change-management.md). Observe mode first:
+# the check reports what it would do and decides nothing until the mode line is deleted.
+version: 1
+mode: observe
+rules:
+  - purpose: "A change takes two people. When Claude's review passes, one is enough and Claude approves."
+    paths: ["**"]
+    verdict: { claude: comments, seats: 2 }  # holds on a fail, and when the review has no result
+    # Authors' resolves count: an author can clear a wrong Code Review finding by resolving its thread, and the weekly change report lists every finding cleared that way.
+    findings:
+      resolution: humans  # every person with write access, so an author can clear their own finding and go green alone. [humans, "!pr/authors"] leaves authors out
+    override:
+      - { if: "claude/code_review = pass", verdict: { claude: approves, seats: 1 } }
+  - purpose: "A change to the review rules always takes two people."
+    paths: ["**/.claude/**"]
+    nested: inherit  # once enforced, also holds under a directory's policy file
+    verdict: { claude: comments, seats: 2 }
+  - purpose: "Nobody can clear a Code Review finding on the review rules or the CI workflows by resolving its thread."
+    paths: ["**/.claude/**", "**/REVIEW.md", "**/.gitattributes", "**/.gitmodules", "**/.github/**", "**/CODEOWNERS"]
+    findings: { resolution: nobody }  # a failed review of these files is fixed, or a second person approves
